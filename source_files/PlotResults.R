@@ -381,7 +381,7 @@ plot_mechanistic <- function(ibm_long, habitat_df, sim_params,
 
 
 plot_population <- function(ibm_summary, spawn_log, fish_registry,
-                            habitat_df, exp_start_date = NULL) {
+                            habitat_df, exp_start_date = NULL, daily_patch = NULL) {
 
   # ── Shared palette, labels, and derived objects ──────────────────────────────
   strategy_pal <- c(
@@ -788,6 +788,35 @@ plot_population <- function(ibm_summary, spawn_log, fish_registry,
     theme(plot.tag = element_text(face = "bold"))
 
 
+  # ── 7. DENSITY-ADJUSTED P_CMAX ───────────────────────────────────────────────
+  # Annual mean per-fish pcmax_adjusted_dd (fish-day average) from daily_patch:
+  # sum_pcmax / n_pcmax pooled over days and patches. Newborns on their first
+  # day have no value and are excluded from n_pcmax. daily_patch only resolves
+  # age 0 vs 1+, so this is not split by single-year age class.
+  p_pcmax_dd <- NULL
+  if (!is.null(daily_patch) &&
+      all(c("n_pcmax", "sum_pcmax") %in% names(daily_patch)) &&
+      nrow(daily_patch) > 0) {
+    pcmax_dd_df <- daily_patch |>
+      group_by(year = year(date), age_group) |>
+      summarise(pcmax_dd = sum(sum_pcmax) / sum(n_pcmax), .groups = "drop") |>
+      filter(is.finite(pcmax_dd)) |>
+      mutate(age_lbl = factor(if_else(age_group == 0L, "Age-0", "Age-1+"),
+                              levels = c("Age-0", "Age-1+")))
+
+    p_pcmax_dd <- ggplot(pcmax_dd_df,
+                         aes(x = year, y = pcmax_dd, color = age_lbl, group = age_lbl)) +
+      geom_line(linewidth = 0.8) + geom_point(size = 2) +
+      scale_color_brewer(palette = "Set1", name = NULL) +
+      scale_y_continuous(limits = c(0, NA)) +
+      labs(x = "Year", y = "Mean pcmax_adjusted_dd",
+           title = "Density-adjusted proportion of Cmax by year and age group",
+           subtitle = "Per-fish mean over fish-days (from daily_patch)") +
+      theme_bw() +
+      theme(panel.grid.minor = element_blank(), legend.position = "top")
+  }
+
+
   # ── Print ────────────────────────────────────────────────────────────────────
   print(p_ann_census)
   print(p_ann_age_struct)
@@ -797,6 +826,7 @@ plot_population <- function(ibm_summary, spawn_log, fish_registry,
   print(p_ann_surv)
   print(p_comp_dynamics)
   print(p_reproduction)
+  if (!is.null(p_pcmax_dd)) print(p_pcmax_dd)
 
   invisible(list(
     ann_census     = p_ann_census,
@@ -808,7 +838,8 @@ plot_population <- function(ibm_summary, spawn_log, fish_registry,
     comp_dynamics  = p_comp_dynamics,
     reproduction   = p_reproduction,
     repro_prop     = p_repro_prop,
-    repro_success  = p_repro_success
+    repro_success  = p_repro_success,
+    pcmax_dd       = p_pcmax_dd
   ))
 }
 

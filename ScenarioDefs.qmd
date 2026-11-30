@@ -500,8 +500,8 @@ Scenarios are generated from a full factorial design: habitat scenario x proport
 # ── Design inputs ────────────────────────────────────────
 exp_n_reps  <- 1
 exp_A_total <- 2.0
-exp_prop_cold    <- c(0.05, 0.25, 0.50, 0.75, 0.95, 1.00) #seq(from = 0.1, to = 1.0, by = 0.1)
-exp_harvest_rate <- 0 #seq(from = 0, to = 0.95, by = 0.05)
+exp_prop_cold    <- seq(from = 0.1, to = 1.0, by = 0.1) #c(0.05, 0.25, 0.50, 0.75, 0.95, 1.00) #
+exp_harvest_rate <- seq(from = 0, to = 0.95, by = 0.05)
 
 # Habitat scenarios and their pcmax values
 habitat_defs <- tribble(

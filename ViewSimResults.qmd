@@ -25,48 +25,104 @@ Load each result .rds object and bind directly into a list. Using a helper funct
 #| cache: false
 
 # Extract params from one file (small object)
-res            <- readRDS("results/Baseline_ColdOnly_005percold_rep01.rds")
-sim_params     <- res$params
-habitat_df     <- res$habitat_df
+# res            <- readRDS("results/Baseline_ColdOnly_005percold_rep01.rds")
+# sim_params     <- res$params
+# habitat_df     <- res$habitat_df
+# exp_start_date <- sim_params$mindate + years(sim_params$nyears_burnin)
+# rm(res)
+sim_params     <- readRDS("source_files/exp_scenarios.rds")[[1]]
 exp_start_date <- sim_params$mindate + years(sim_params$nyears_burnin)
-rm(res)
 
 # Helper: read one scenario, keep only the objects needed by plot_population(),
 # and free res (including the large ibm_long) before returning
-load_scen <- function(path, pc, ht, pcmax_cold, pcmax_warm) {
-  res <- readRDS(path)
-  list(
-    ibm_summary   = res$ibm_summary,
-    spawn_log     = res$spawn_log,
-    fish_registry = res$fish_registry,
-    habitat_df    = res$habitat_df,
-    pc = pc, ht = ht, pcmax_cold = pcmax_cold, pcmax_warm = pcmax_warm
-  )
+# load_scen <- function(path, pc, ht, pcmax_cold, pcmax_warm) {
+#   res <- readRDS(path)
+#   list(
+#     ibm_summary   = res$ibm_summary,
+#     spawn_log     = res$spawn_log,
+#     fish_registry = res$fish_registry,
+#     habitat_df    = res$habitat_df,
+#     pc = pc, ht = ht, pcmax_cold = pcmax_cold, pcmax_warm = pcmax_warm
+#   )
+# }
+# 
+# ibm_list_mech <- list(
+#   load_scen("results/Baseline_ColdOnly_100percold_rep01.rds",        1.00, "Cold only",            0.5, NA_real_),
+#   load_scen("results/Baseline_ColdOnly_095percold_rep01.rds",        0.95, "Cold only",            0.5, NA_real_),
+#   load_scen("results/Baseline_ColdOnly_075percold_rep01.rds",        0.75, "Cold only",            0.5, NA_real_),
+#   load_scen("results/Baseline_ColdOnly_050percold_rep01.rds",        0.50, "Cold only",            0.5, NA_real_),
+#   load_scen("results/Baseline_ColdOnly_025percold_rep01.rds",        0.25, "Cold only",            0.5, NA_real_),
+#   load_scen("results/Baseline_ColdOnly_010percold_rep01.rds",        0.10, "Cold only",            0.5, NA_real_),
+#   load_scen("results/Baseline_ColdOnly_005percold_rep01.rds",        0.05, "Cold only",            0.5, NA_real_),
+# 
+#   load_scen("results/Baseline_ColdWarm_095percold_rep01.rds",        0.95, "Cold + Warm",          0.5, 0.5),
+#   load_scen("results/Baseline_ColdWarm_075percold_rep01.rds",        0.75, "Cold + Warm",          0.5, 0.5),
+#   load_scen("results/Baseline_ColdWarm_050percold_rep01.rds",        0.50, "Cold + Warm",          0.5, 0.5),
+#   load_scen("results/Baseline_ColdWarm_025percold_rep01.rds",        0.25, "Cold + Warm",          0.5, 0.5),
+#   load_scen("results/Baseline_ColdWarm_010percold_rep01.rds",        0.10, "Cold + Warm",          0.5, 0.5),
+#   load_scen("results/Baseline_ColdWarm_005percold_rep01.rds",        0.05, "Cold + Warm",          0.5, 0.5),
+#   
+#   load_scen("results/Baseline_ColdWarmHighP_095percold_rep01.rds",   0.95, "Cold + Warm (high P)", 0.5, 0.6),
+#   load_scen("results/Baseline_ColdWarmHighP_075percold_rep01.rds",   0.75, "Cold + Warm (high P)", 0.5, 0.6),
+#   load_scen("results/Baseline_ColdWarmHighP_050percold_rep01.rds",   0.50, "Cold + Warm (high P)", 0.5, 0.6),
+#   load_scen("results/Baseline_ColdWarmHighP_025percold_rep01.rds",   0.25, "Cold + Warm (high P)", 0.5, 0.6),
+#   load_scen("results/Baseline_ColdWarmHighP_010percold_rep01.rds",   0.10, "Cold + Warm (high P)", 0.5, 0.6),
+#   load_scen("results/Baseline_ColdWarmHighP_005percold_rep01.rds",   0.05, "Cold + Warm (high P)", 0.5, 0.6)
+# )
+
+# ── Load combined results (written by ProcessScenarios.R) ─────────────────────
+# Rebuild `ibm_list_mech` (one element per scenario, same structure as the
+# load_scen() version above) from the combined .rds files. Design metadata
+# columns are dropped from each table. The plotting sections below index this
+# list by position (habitat, then prop_cold descending).
+comb_dir  <- "results/combined"
+meta_drop <- c("scenario", "habitat", "prop_cold", "harvest_rate", "pcmax_cold", "pcmax_warm",
+               "A_cold", "A_warm", "harvestable_size", "rep", "sim_seed")
+
+read_comb <- function(name) {
+  readRDS(file.path(comb_dir, paste0(name, ".rds")))
 }
 
-ibm_list_mech <- list(
-  load_scen("results/Baseline_ColdOnly_100percold_rep01.rds",        1.00, "Cold only",            0.5, NA_real_),
-  load_scen("results/Baseline_ColdOnly_095percold_rep01.rds",        0.95, "Cold only",            0.5, NA_real_),
-  load_scen("results/Baseline_ColdOnly_075percold_rep01.rds",        0.75, "Cold only",            0.5, NA_real_),
-  load_scen("results/Baseline_ColdOnly_050percold_rep01.rds",        0.50, "Cold only",            0.5, NA_real_),
-  load_scen("results/Baseline_ColdOnly_025percold_rep01.rds",        0.25, "Cold only",            0.5, NA_real_),
-  load_scen("results/Baseline_ColdOnly_010percold_rep01.rds",        0.10, "Cold only",            0.5, NA_real_),
-  load_scen("results/Baseline_ColdOnly_005percold_rep01.rds",        0.05, "Cold only",            0.5, NA_real_),
+hab_labels <- c(ColdOnly = "Cold only", ColdWarm = "Cold + Warm", ColdWarmHighP = "Cold + Warm (high P)")
 
-  load_scen("results/Baseline_ColdWarm_095percold_rep01.rds",        0.95, "Cold + Warm",          0.5, 0.5),
-  load_scen("results/Baseline_ColdWarm_075percold_rep01.rds",        0.75, "Cold + Warm",          0.5, 0.5),
-  load_scen("results/Baseline_ColdWarm_050percold_rep01.rds",        0.50, "Cold + Warm",          0.5, 0.5),
-  load_scen("results/Baseline_ColdWarm_025percold_rep01.rds",        0.25, "Cold + Warm",          0.5, 0.5),
-  load_scen("results/Baseline_ColdWarm_010percold_rep01.rds",        0.10, "Cold + Warm",          0.5, 0.5),
-  load_scen("results/Baseline_ColdWarm_005percold_rep01.rds",        0.05, "Cold + Warm",          0.5, 0.5),
-  
-  load_scen("results/Baseline_ColdWarmHighP_095percold_rep01.rds",   0.95, "Cold + Warm (high P)", 0.5, 0.6),
-  load_scen("results/Baseline_ColdWarmHighP_075percold_rep01.rds",   0.75, "Cold + Warm (high P)", 0.5, 0.6),
-  load_scen("results/Baseline_ColdWarmHighP_050percold_rep01.rds",   0.50, "Cold + Warm (high P)", 0.5, 0.6),
-  load_scen("results/Baseline_ColdWarmHighP_025percold_rep01.rds",   0.25, "Cold + Warm (high P)", 0.5, 0.6),
-  load_scen("results/Baseline_ColdWarmHighP_010percold_rep01.rds",   0.10, "Cold + Warm (high P)", 0.5, 0.6),
-  load_scen("results/Baseline_ColdWarmHighP_005percold_rep01.rds",   0.05, "Cold + Warm (high P)", 0.5, 0.6)
-)
+# One row per scenario (filter here to subset)
+ext_df <- read_comb("extinct") |>
+  filter(harvest_rate == 0) |>
+  arrange(factor(habitat, levels = names(hab_labels)), desc(prop_cold))
+
+# habitat_df keeps its own time-varying A_cold / A_warm / pcmax_* columns (used by
+# plot_population), so only the scenario key is dropped there
+split_comb <- function(name, drop = meta_drop) {
+  d <- read_comb(name) |>
+    filter(scenario %in% ext_df$scenario)
+  split(select(d, -any_of(drop)), d$scenario)
+}
+
+comb <- list(ibm_summary   = split_comb("ibm_summary"),
+             spawn_log     = split_comb("spawn_log"),
+             fish_registry = split_comb("fish_registry"),
+             habitat_df    = split_comb("habitat_df", drop = "scenario"),
+             daily_patch   = split_comb("daily_patch"))
+
+# Extinct runs have empty tables, which ProcessScenarios.R does not write. Return a
+# zero-row table with the same columns as another scenario's.
+get_scen <- function(tbl_list, scenario) {
+  tbl_list[[scenario]] %||% dplyr::slice(tbl_list[[1]], 0)
+}
+
+ibm_list_mech <- ext_df |>
+  purrr::pmap(\(scenario, habitat, prop_cold, pcmax_cold, pcmax_warm, ...) {
+    list(ibm_summary   = get_scen(comb$ibm_summary,   scenario),
+         spawn_log     = get_scen(comb$spawn_log,     scenario),
+         fish_registry = get_scen(comb$fish_registry, scenario),
+         habitat_df    = get_scen(comb$habitat_df,    scenario),
+         daily_patch   = get_scen(comb$daily_patch,   scenario),
+         pc = prop_cold, ht = unname(hab_labels[habitat]),
+         pcmax_cold = pcmax_cold,
+         # Cold-only runs have no warm patch (matches the original load_scen() calls)
+         pcmax_warm = if (habitat == "ColdOnly") NA_real_ else pcmax_warm)
+  })
+rm(comb)
 ```
 
 
@@ -84,6 +140,7 @@ plot_population(
   spawn_log      = ibm_list_mech[[1]]$spawn_log,
   fish_registry  = ibm_list_mech[[1]]$fish_registry,
   habitat_df     = ibm_list_mech[[1]]$habitat_df,
+  daily_patch    = ibm_list_mech[[1]]$daily_patch,
   exp_start_date = exp_start_date
 )
 ```
@@ -100,6 +157,7 @@ plot_population(
   spawn_log      = ibm_list_mech[[2]]$spawn_log,
   fish_registry  = ibm_list_mech[[2]]$fish_registry,
   habitat_df     = ibm_list_mech[[2]]$habitat_df,
+  daily_patch    = ibm_list_mech[[2]]$daily_patch,
   exp_start_date = exp_start_date
 )
 ```
@@ -116,6 +174,7 @@ plot_population(
   spawn_log      = ibm_list_mech[[3]]$spawn_log,
   fish_registry  = ibm_list_mech[[3]]$fish_registry,
   habitat_df     = ibm_list_mech[[3]]$habitat_df,
+  daily_patch    = ibm_list_mech[[3]]$daily_patch,
   exp_start_date = exp_start_date
 )
 ```
@@ -132,6 +191,7 @@ plot_population(
   spawn_log      = ibm_list_mech[[4]]$spawn_log,
   fish_registry  = ibm_list_mech[[4]]$fish_registry,
   habitat_df     = ibm_list_mech[[4]]$habitat_df,
+  daily_patch    = ibm_list_mech[[4]]$daily_patch,
   exp_start_date = exp_start_date
 )
 ```
@@ -148,11 +208,12 @@ plot_population(
   spawn_log      = ibm_list_mech[[5]]$spawn_log,
   fish_registry  = ibm_list_mech[[5]]$fish_registry,
   habitat_df     = ibm_list_mech[[5]]$habitat_df,
+  daily_patch    = ibm_list_mech[[5]]$daily_patch,
   exp_start_date = exp_start_date
 )
 ```
 
-### 10% cold
+### 5% cold
 
 Annual abundance/biomass, age structure, weight-at-age, density-growth, apparent survival, compensatory dynamics, and reproduction.
 
@@ -164,23 +225,7 @@ plot_population(
   spawn_log      = ibm_list_mech[[6]]$spawn_log,
   fish_registry  = ibm_list_mech[[6]]$fish_registry,
   habitat_df     = ibm_list_mech[[6]]$habitat_df,
-  exp_start_date = exp_start_date
-)
-```
-
-
-### 5% cold
-
-Annual abundance/biomass, age structure, weight-at-age, density-growth, apparent survival, compensatory dynamics, and reproduction.
-
-```{r}
-#| fig-width: 10
-#| fig-height: 6
-plot_population(
-  ibm_summary    = ibm_list_mech[[7]]$ibm_summary,
-  spawn_log      = ibm_list_mech[[7]]$spawn_log,
-  fish_registry  = ibm_list_mech[[7]]$fish_registry,
-  habitat_df     = ibm_list_mech[[7]]$habitat_df,
+  daily_patch    = ibm_list_mech[[6]]$daily_patch,
   exp_start_date = exp_start_date
 )
 ```
@@ -197,15 +242,33 @@ Annual abundance/biomass, age structure, weight-at-age, density-growth, apparent
 #| fig-width: 10
 #| fig-height: 6
 plot_population(
-  ibm_summary    = ibm_list_mech[[8]]$ibm_summary,
-  spawn_log      = ibm_list_mech[[8]]$spawn_log,
-  fish_registry  = ibm_list_mech[[8]]$fish_registry,
-  habitat_df     = ibm_list_mech[[8]]$habitat_df,
+  ibm_summary    = ibm_list_mech[[7]]$ibm_summary,
+  spawn_log      = ibm_list_mech[[7]]$spawn_log,
+  fish_registry  = ibm_list_mech[[7]]$fish_registry,
+  habitat_df     = ibm_list_mech[[7]]$habitat_df,
+  daily_patch    = ibm_list_mech[[7]]$daily_patch,
   exp_start_date = exp_start_date
 )
 ```
 
 ### 75% cold / 25% warm
+
+Annual abundance/biomass, age structure, weight-at-age, density-growth, apparent survival, compensatory dynamics, and reproduction.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 6
+plot_population(
+  ibm_summary    = ibm_list_mech[[8]]$ibm_summary,
+  spawn_log      = ibm_list_mech[[8]]$spawn_log,
+  fish_registry  = ibm_list_mech[[8]]$fish_registry,
+  habitat_df     = ibm_list_mech[[8]]$habitat_df,
+  daily_patch    = ibm_list_mech[[8]]$daily_patch,
+  exp_start_date = exp_start_date
+)
+```
+
+### 50% cold / 50% warm
 
 Annual abundance/biomass, age structure, weight-at-age, density-growth, apparent survival, compensatory dynamics, and reproduction.
 
@@ -217,22 +280,7 @@ plot_population(
   spawn_log      = ibm_list_mech[[9]]$spawn_log,
   fish_registry  = ibm_list_mech[[9]]$fish_registry,
   habitat_df     = ibm_list_mech[[9]]$habitat_df,
-  exp_start_date = exp_start_date
-)
-```
-
-### 50% cold / 50% warm
-
-Annual abundance/biomass, age structure, weight-at-age, density-growth, apparent survival, compensatory dynamics, and reproduction.
-
-```{r}
-#| fig-width: 10
-#| fig-height: 6
-plot_population(
-  ibm_summary    = ibm_list_mech[[10]]$ibm_summary,
-  spawn_log      = ibm_list_mech[[10]]$spawn_log,
-  fish_registry  = ibm_list_mech[[10]]$fish_registry,
-  habitat_df     = ibm_list_mech[[10]]$habitat_df,
+  daily_patch    = ibm_list_mech[[9]]$daily_patch,
   exp_start_date = exp_start_date
 )
 ```
@@ -245,26 +293,11 @@ Annual abundance/biomass, age structure, weight-at-age, density-growth, apparent
 #| fig-width: 10
 #| fig-height: 6
 plot_population(
-  ibm_summary    = ibm_list_mech[[11]]$ibm_summary,
-  spawn_log      = ibm_list_mech[[11]]$spawn_log,
-  fish_registry  = ibm_list_mech[[11]]$fish_registry,
-  habitat_df     = ibm_list_mech[[11]]$habitat_df,
-  exp_start_date = exp_start_date
-)
-```
-
-### 10% cold / 90% warm
-
-Annual abundance/biomass, age structure, weight-at-age, density-growth, apparent survival, compensatory dynamics, and reproduction.
-
-```{r}
-#| fig-width: 10
-#| fig-height: 6
-plot_population(
-  ibm_summary    = ibm_list_mech[[12]]$ibm_summary,
-  spawn_log      = ibm_list_mech[[12]]$spawn_log,
-  fish_registry  = ibm_list_mech[[12]]$fish_registry,
-  habitat_df     = ibm_list_mech[[12]]$habitat_df,
+  ibm_summary    = ibm_list_mech[[10]]$ibm_summary,
+  spawn_log      = ibm_list_mech[[10]]$spawn_log,
+  fish_registry  = ibm_list_mech[[10]]$fish_registry,
+  habitat_df     = ibm_list_mech[[10]]$habitat_df,
+  daily_patch    = ibm_list_mech[[10]]$daily_patch,
   exp_start_date = exp_start_date
 )
 ```
@@ -277,17 +310,18 @@ Annual abundance/biomass, age structure, weight-at-age, density-growth, apparent
 #| fig-width: 10
 #| fig-height: 6
 plot_population(
-  ibm_summary    = ibm_list_mech[[13]]$ibm_summary,
-  spawn_log      = ibm_list_mech[[13]]$spawn_log,
-  fish_registry  = ibm_list_mech[[13]]$fish_registry,
-  habitat_df     = ibm_list_mech[[13]]$habitat_df,
+  ibm_summary    = ibm_list_mech[[11]]$ibm_summary,
+  spawn_log      = ibm_list_mech[[11]]$spawn_log,
+  fish_registry  = ibm_list_mech[[11]]$fish_registry,
+  habitat_df     = ibm_list_mech[[11]]$habitat_df,
+  daily_patch    = ibm_list_mech[[11]]$daily_patch,
   exp_start_date = exp_start_date
 )
 ```
 
 ---
 
-## Cold + Warm, high Pcmax in warm (0.6)
+## Cold + Warm, high Pcmax in warm
 
 ### 95% cold / 5% warm
 
@@ -297,10 +331,11 @@ Annual abundance/biomass, age structure, weight-at-age, density-growth, apparent
 #| fig-width: 10
 #| fig-height: 6
 plot_population(
-  ibm_summary    = ibm_list_mech[[14]]$ibm_summary,
-  spawn_log      = ibm_list_mech[[14]]$spawn_log,
-  fish_registry  = ibm_list_mech[[14]]$fish_registry,
-  habitat_df     = ibm_list_mech[[14]]$habitat_df,
+  ibm_summary    = ibm_list_mech[[12]]$ibm_summary,
+  spawn_log      = ibm_list_mech[[12]]$spawn_log,
+  fish_registry  = ibm_list_mech[[12]]$fish_registry,
+  habitat_df     = ibm_list_mech[[12]]$habitat_df,
+  daily_patch    = ibm_list_mech[[12]]$daily_patch,
   exp_start_date = exp_start_date
 )
 ```
@@ -313,10 +348,11 @@ Annual abundance/biomass, age structure, weight-at-age, density-growth, apparent
 #| fig-width: 10
 #| fig-height: 6
 plot_population(
-  ibm_summary    = ibm_list_mech[[15]]$ibm_summary,
-  spawn_log      = ibm_list_mech[[15]]$spawn_log,
-  fish_registry  = ibm_list_mech[[15]]$fish_registry,
-  habitat_df     = ibm_list_mech[[15]]$habitat_df,
+  ibm_summary    = ibm_list_mech[[13]]$ibm_summary,
+  spawn_log      = ibm_list_mech[[13]]$spawn_log,
+  fish_registry  = ibm_list_mech[[13]]$fish_registry,
+  habitat_df     = ibm_list_mech[[13]]$habitat_df,
+  daily_patch    = ibm_list_mech[[13]]$daily_patch,
   exp_start_date = exp_start_date
 )
 ```
@@ -329,10 +365,11 @@ Annual abundance/biomass, age structure, weight-at-age, density-growth, apparent
 #| fig-width: 10
 #| fig-height: 6
 plot_population(
-  ibm_summary    = ibm_list_mech[[16]]$ibm_summary,
-  spawn_log      = ibm_list_mech[[16]]$spawn_log,
-  fish_registry  = ibm_list_mech[[16]]$fish_registry,
-  habitat_df     = ibm_list_mech[[16]]$habitat_df,
+  ibm_summary    = ibm_list_mech[[14]]$ibm_summary,
+  spawn_log      = ibm_list_mech[[14]]$spawn_log,
+  fish_registry  = ibm_list_mech[[14]]$fish_registry,
+  habitat_df     = ibm_list_mech[[14]]$habitat_df,
+  daily_patch    = ibm_list_mech[[14]]$daily_patch,
   exp_start_date = exp_start_date
 )
 ```
@@ -345,26 +382,11 @@ Annual abundance/biomass, age structure, weight-at-age, density-growth, apparent
 #| fig-width: 10
 #| fig-height: 6
 plot_population(
-  ibm_summary    = ibm_list_mech[[17]]$ibm_summary,
-  spawn_log      = ibm_list_mech[[17]]$spawn_log,
-  fish_registry  = ibm_list_mech[[17]]$fish_registry,
-  habitat_df     = ibm_list_mech[[17]]$habitat_df,
-  exp_start_date = exp_start_date
-)
-```
-
-### 10% cold / 90% warm
-
-Annual abundance/biomass, age structure, weight-at-age, density-growth, apparent survival, compensatory dynamics, and reproduction.
-
-```{r}
-#| fig-width: 10
-#| fig-height: 6
-plot_population(
-  ibm_summary    = ibm_list_mech[[18]]$ibm_summary,
-  spawn_log      = ibm_list_mech[[18]]$spawn_log,
-  fish_registry  = ibm_list_mech[[18]]$fish_registry,
-  habitat_df     = ibm_list_mech[[18]]$habitat_df,
+  ibm_summary    = ibm_list_mech[[15]]$ibm_summary,
+  spawn_log      = ibm_list_mech[[15]]$spawn_log,
+  fish_registry  = ibm_list_mech[[15]]$fish_registry,
+  habitat_df     = ibm_list_mech[[15]]$habitat_df,
+  daily_patch    = ibm_list_mech[[15]]$daily_patch,
   exp_start_date = exp_start_date
 )
 ```
@@ -377,10 +399,11 @@ Annual abundance/biomass, age structure, weight-at-age, density-growth, apparent
 #| fig-width: 10
 #| fig-height: 6
 plot_population(
-  ibm_summary    = ibm_list_mech[[19]]$ibm_summary,
-  spawn_log      = ibm_list_mech[[19]]$spawn_log,
-  fish_registry  = ibm_list_mech[[19]]$fish_registry,
-  habitat_df     = ibm_list_mech[[19]]$habitat_df,
+  ibm_summary    = ibm_list_mech[[16]]$ibm_summary,
+  spawn_log      = ibm_list_mech[[16]]$spawn_log,
+  fish_registry  = ibm_list_mech[[16]]$fish_registry,
+  habitat_df     = ibm_list_mech[[16]]$habitat_df,
+  daily_patch    = ibm_list_mech[[16]]$daily_patch,
   exp_start_date = exp_start_date
 )
 ```

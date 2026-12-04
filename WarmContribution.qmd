@@ -78,7 +78,7 @@ exp_start_date <- base_params$mindate + years(base_params$nyears_burnin)
 # ── Load combined CSVs (written by ProcessScenarios.R) ────────────────────────
 # Rebuild `ibm_list_mech` (one element per scenario; only `dp` is needed here)
 # from the combined CSVs. Design metadata columns are dropped from `dp`.
-comb_dir  <- "results/combined"
+comb_dir  <- "results/combined_full"
 meta_drop <- c("scenario", "habitat", "prop_cold", "harvest_rate",
                "pcmax_cold", "pcmax_warm", "A_cold", "A_warm", "harvestable_size",
                "rep", "sim_seed")
@@ -104,7 +104,8 @@ rm(dp_comb)
 ibm_list_mech <- ext_df |>
   purrr::pmap(\(scenario, habitat, prop_cold, pcmax_cold, pcmax_warm, ...) {
     list(dp         = dp_list[[scenario]] %||% dplyr::slice(dp_list[[1]], 0),
-         pc         = prop_cold,
+         # Rounded so exact comparisons with scen_meta$prop_cold work (e.g. 0.30000000000000004 vs 0.3)
+         pc         = round(prop_cold, 2),
          ht         = unname(hab_labels[habitat]),
          pcmax_cold = pcmax_cold,
          # Cold-only runs have no warm patch (matches the original load_scen() calls)
@@ -121,13 +122,13 @@ Summarize within each scenario before combining to avoid loading all fifteen ful
 
 # ── Scenario metadata ─────────────────────────────────────────────────────────
 scen_meta <- tibble(
-  scen_key  = c("100", "95", "75", "50", "25", "10", "05"),
-  label     = c("100% cold", "95% cold", "75% cold", "50% cold", "25% cold", "10% cold", "5% cold"),
-  prop_cold = c(1.00, 0.95, 0.75, 0.50, 0.25, 0.10, 0.05)
+  scen_key  = c("100", "90", "80", "70", "60", "50", "40", "30", "20", "10"), #c("100", "95", "75", "50", "25", "05"),
+  label     = c("100% cold", "90% cold", "80% cold", "70% cold", "60% cold", "50% cold", "40% cold", "30% cold", "20% cold", "10% cold"), #c("100% cold", "95% cold", "75% cold", "50% cold", "25% cold", "5% cold"),
+  prop_cold = c(1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1) #c(1.00, 0.95, 0.75, 0.50, 0.25, 0.05)
 )
 
 scen_pal <- setNames(
-  hcl.colors(7, "Zissou 1"),
+  hcl.colors(length(scen_meta$label), "Zissou 1"),
   scen_meta$label
 )
 
@@ -423,7 +424,7 @@ p_net_annual <- ggplot(net_annual, aes(x = prop_f, y = net_g/1000, fill = patch)
   geom_col() +
   geom_hline(yintercept = 0, linewidth = 0.3) +
   scale_fill_manual(values = c("Cold patch" = "#6BAED6", "Warm patch" = "#FC8D59", "Warm patch (high P)" = "#B30000"), name = NULL) +
-  scale_x_discrete(labels = scales::label_percent(accuracy = 1)(
+  scale_x_discrete(labels = scales::label_percent(accuracy = 1, suffix = "")(
     sort(unique(net_annual$prop_cold), decreasing = TRUE))) +
   scale_y_continuous(labels = scales::label_comma()) +
   facet_wrap(~hab_type) +
@@ -454,12 +455,12 @@ p_net_seasonal <- ggplot(net_seasonal, aes(x = prop_f, y = net_g/1000, fill = pa
   geom_col() +
   geom_hline(yintercept = 0, linewidth = 0.3) +
   scale_fill_manual(values = c("Cold patch" = "#6BAED6", "Warm patch" = "#FC8D59", "Warm patch (high P)" = "#B30000"), name = NULL) +
-  scale_x_discrete(labels = scales::label_percent(accuracy = 1)(
+  scale_x_discrete(labels = scales::label_percent(accuracy = 1, suffix = "")(
     sort(unique(net_seasonal$prop_cold), decreasing = TRUE))) +
   scale_y_continuous(labels = scales::label_comma()) +
   facet_grid(hab_type ~ season) +
   labs(
-    x        = "Proportion cold habitat",
+    x        = "Proportion cold habitat (%)",
     y        = "Mean net production (kg)",
     title    = "Seasonal"
   ) +
@@ -502,14 +503,13 @@ cf_comp_cols <- c("Warm patch net growth (direct)" = "#B30000",
 
 cf_x_scale <- scale_x_continuous(
   breaks = scen_meta$prop_cold,
-  labels = scales::label_percent(accuracy = 1),
+  labels = scales::label_percent(accuracy = 1, suffix = ""),
   transform = "reverse"
 )
 cf_theme <- list(
   theme_bw(base_size = 12),
   theme(panel.grid = element_blank(),
-        axis.text   = element_text(color = "black"),
-        axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
+        axis.text   = element_text(color = "black"))
 )
 
 # ── Annual: cold-patch net growth in matched Cold only runs ───────────────────
@@ -545,11 +545,11 @@ cf_annual |>
              position = position_dodge(width = 0.03)) +
   scale_color_manual(values = hab_cols, name = "Habitat scenario") +
   scale_fill_manual(values = hab_cols, name = "Habitat scenario") +
-  scale_y_continuous(labels = scales::label_percent()) +
+  scale_y_continuous(labels = scales::label_percent(suffix = ""), limits = c(0,1)) +
   cf_x_scale +
   labs(
-    x        = "Proportion cold habitat",
-    y        = "Fraction of annual net production\ndue to warm habitat",
+    x        = "Proportion cold habitat (%)",
+    y        = "Proportion of annual net production\ndue to warm habitat (%)",
     title    = "Relative importance of warm habitat",
     subtitle = "Error bars = \u00b11 SD across years  |  1:1 line is the area-proportional expectation"
   ) +
@@ -584,12 +584,12 @@ cf_decomp |>
                "Warm patch net growth (direct), Cold + Warm (high P)" = unname(hab_cols["Cold + Warm (high P)"]),
                "Change in cold-patch growth vs Cold only (indirect)"  = unname(hab_cols["Cold only"])),
     name = NULL) +
-  scale_x_discrete(labels = scales::label_percent(accuracy = 1)(
+  scale_x_discrete(labels = scales::label_percent(accuracy = 1, suffix = "")(
     sort(unique(cf_decomp$prop_cold), decreasing = TRUE))) +
   scale_y_continuous(labels = scales::label_comma()) +
   facet_wrap(~ hab_type) +
   labs(
-    x        = "Proportion cold habitat",
+    x        = "Proportion cold habitat (%)",
     y        = "Mean annual net production (kg)",
     title    = "Warm-habitat benefit decomposed",
     subtitle = "Diamond = total benefit (direct + indirect effects of warm habitat)"
@@ -649,12 +649,12 @@ cf_seasonal |>
              position = position_dodge(width = 0.03)) +
   scale_color_manual(values = hab_cols, name = "Habitat scenario") +
   scale_fill_manual(values = hab_cols, name = "Habitat scenario") +
-  scale_y_continuous(labels = scales::label_percent()) +
+  scale_y_continuous(labels = scales::label_percent(suffix = "")) +
   cf_x_scale +
   facet_wrap(~ season, nrow = 1) +
   labs(
-    x        = "Proportion cold habitat",
-    y        = "Seasonal benefit as fraction of\nannual net production",
+    x        = "Proportion cold habitat (%)",
+    y        = "Seasonal benefit as fraction of\nannual net production (%)",
     title    = "Seasonal relative importance of warm habitat",
     subtitle = "Seasons sum to the annual fraction  |  Error bars = \u00b11 SD across years"
   ) +
@@ -689,12 +689,12 @@ cf_decomp_seas |>
                "Warm patch net growth (direct), Cold + Warm (high P)" = unname(hab_cols["Cold + Warm (high P)"]),
                "Change in cold-patch growth vs Cold only (indirect)"  = unname(hab_cols["Cold only"])),
     name = NULL) +
-  scale_x_discrete(labels = scales::label_percent(accuracy = 1)(
+  scale_x_discrete(labels = scales::label_percent(accuracy = 1, suffix = "")(
     sort(unique(cf_decomp_seas$prop_cold), decreasing = TRUE))) +
   scale_y_continuous(labels = scales::label_comma()) +
   facet_grid(hab_type ~ season) +
   labs(
-    x        = "Proportion cold habitat",
+    x        = "Proportion cold habitat (%)",
     y        = "Mean seasonal net production (kg)",
     title    = "Seasonal warm-habitat benefit decomposed",
     subtitle = "Diamond = total seasonal benefit (Cold + Warm \u2212 Cold only)"

@@ -81,7 +81,7 @@ exp_start_date <- base_params$mindate + years(base_params$nyears_burnin)
 # Rebuild `ibm_list_mech` (one element per scenario, same structure as the
 # load_scen() version above) from the combined CSVs. Design metadata columns are
 # dropped from each table so downstream code sees the original columns.
-comb_dir  <- "results/combined"
+comb_dir  <- "results/combined_full"
 meta_drop <- c("scenario", "habitat", "prop_cold", "harvest_rate",
                "pcmax_cold", "pcmax_warm", "A_cold", "A_warm", "harvestable_size",
                "rep", "sim_seed")
@@ -123,7 +123,8 @@ ibm_list_mech <- ext_df |>
          spawn_log   = get_scen(comb$spawn_log,   scenario),
          surv_by_dsh = get_scen(comb$surv_by_dsh, scenario),
          extinct     = extinct,
-         pc          = prop_cold,
+         # Rounded so exact comparisons/joins with scen_meta$prop_cold work (e.g. 0.30000000000000004 vs 0.3)
+         pc          = round(prop_cold, 2),
          ht          = unname(hab_labels[habitat]),
          pcmax_cold  = pcmax_cold,
          # Cold-only runs have no warm patch (matches the original load_scen() calls)
@@ -140,18 +141,18 @@ Summarize within each scenario before combining to avoid loading all fifteen ful
 
 # ── Scenario metadata ─────────────────────────────────────────────────────────
 scen_meta <- tibble(
-  scen_key  = c("100", "95", "75", "50", "25", "05"),
-  label     = c("100% cold", "95% cold", "75% cold", "50% cold", "25% cold", "5% cold"),
-  prop_cold = c(1.00, 0.95, 0.75, 0.50, 0.25, 0.05)
+  scen_key  = c("100", "90", "80", "70", "60", "50", "40", "30", "20", "10"), #c("100", "95", "75", "50", "25", "05"),
+  label     = c("100% cold", "90% cold", "80% cold", "70% cold", "60% cold", "50% cold", "40% cold", "30% cold", "20% cold", "10% cold"), #c("100% cold", "95% cold", "75% cold", "50% cold", "25% cold", "5% cold"),
+  prop_cold = c(1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1) #c(1.00, 0.95, 0.75, 0.50, 0.25, 0.05)
 )
 
 # factor levels
-pc_levels <- c(1.00, 0.95, 0.75, 0.50, 0.25, 0.05)
-pc_levels_mech <- c(1.00, 0.95, 0.75, 0.50, 0.25, 0.05)
-pc_labels_mech <- c("100% cold", "95% cold", "75% cold", "50% cold", "25% cold", "5% cold")
+pc_levels <- c(1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1) #c(1.00, 0.95, 0.75, 0.50, 0.25, 0.05)
+pc_levels_mech <- c(1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1) #c(1.00, 0.95, 0.75, 0.50, 0.25, 0.05)
+pc_labels_mech <- c("100% cold", "90% cold", "80% cold", "70% cold", "60% cold", "50% cold", "40% cold", "30% cold", "20% cold", "10% cold") #c("100% cold", "95% cold", "75% cold", "50% cold", "25% cold", "5% cold")
 
 scen_pal <- setNames(
-  hcl.colors(7, "Zissou 1"),
+  hcl.colors(length(scen_meta$label), "Zissou 1"),
   scen_meta$label
 )
 
@@ -245,9 +246,9 @@ exp_spawn_yr <- purrr::map_dfr(ibm_list_mech, function(scen) {
     summarise(n_spawners    = n_distinct(parent_pid),
               biom_spawn_kg = sum(parent_wt) / 1000,
               .groups = "drop") |>
-    mutate(hab_type = scen$ht, prop_cold = scen$pc)
+    mutate(hab_type = scen$ht, scen_key = pc_to_key(scen$pc))
 }) |>
-  left_join(scen_meta, by = "prop_cold") |>
+  left_join(scen_meta, by = "scen_key") |>
   mutate(
     label    = factor(label,    levels = scen_meta$label),
     hab_type = factor(hab_type, levels = c("Cold only", "Cold + Warm", "Cold + Warm (high P)"))
@@ -284,9 +285,9 @@ first_repro <- purrr::map_dfr(ibm_list_mech, function(scen) {
     transmute(parent_pid,
               age_first = (dayofsim - birth_day) / 365,
               hab_type  = scen$ht,
-              prop_cold = scen$pc)
+              scen_key  = pc_to_key(scen$pc))
 }) |>
-  left_join(scen_meta, by = "prop_cold") |>
+  left_join(scen_meta, by = "scen_key") |>
   mutate(label    = factor(label,    levels = scen_meta$label),
          hab_type = factor(hab_type, levels = levels(exp_oct1$hab_type)))
 
@@ -346,8 +347,8 @@ summ_plot <- function(y_var, y_lab, x_lab = NULL) {
     scale_color_manual(values = hab_cols, name = "Scenario", drop = FALSE) +
     scale_fill_manual(values = hab_cols, name = "Scenario", drop = FALSE) +
     scale_x_continuous(breaks = scen_meta$prop_cold,
-                       labels = scales::label_percent(accuracy = 1),
-                       limits = c(0, 1), transform = "reverse") +
+                       labels = scales::label_percent(accuracy = 1, suffix = ""),
+                       transform = "reverse") +
     scale_y_continuous(limits = c(0, NA)) +
     labs(x = x_lab, y = y_lab) +
     theme_bw(base_size = 12) +
@@ -356,8 +357,8 @@ summ_plot <- function(y_var, y_lab, x_lab = NULL) {
 
 (summ_plot("max_age",       "Maximum age (99th percentile, yr)") +
    summ_plot("max_wt",        "Maximum size (99th percentile, g)") +
-   summ_plot("age_first",     "Mean age at first reproduction (yr)", "Proportion cold habitat") +
-   summ_plot("participation", "Mean spawning participation", "Proportion cold habitat")) +
+   summ_plot("age_first",     "Mean age at first reproduction (yr)", "Proportion cold habitat (%)") +
+   summ_plot("participation", "Mean spawning participation", "Proportion cold habitat (%)")) +
   plot_layout(ncol = 2, guides = "collect") +
   plot_annotation(title = "Summary of key population metrics")
 ```
@@ -435,8 +436,8 @@ cold_x <- function(xlab = NULL) {
   list(
     scale_x_continuous(
       breaks = scen_meta$prop_cold,
-      labels = scales::label_percent(accuracy = 1),
-      limits = c(0, 1),
+      labels = scales::label_percent(accuracy = 1, suffix = ""),
+      # limits = c(0, 1),
       transform = "reverse"
     ),
     labs(x = xlab)
@@ -473,7 +474,7 @@ p_mean_sp_n <- ab_plot(spawn_sum, "mean_n", "sd_n", y_lab = NULL,               
 
 ylimits <- c(0, max(pop_sum$mean_b + pop_sum$sd_b, adult_sum$mean_b + adult_sum$sd_b, spawn_sum$mean_b + spawn_sum$sd_b))
 p_mean_b    <- ab_plot(pop_sum,   "mean_b", "sd_b", y_lab = "Mean biomass (kg)",  title_str = NULL, y_limits = ylimits) + cold_x()
-p_mean_ad_b <- ab_plot(adult_sum, "mean_b", "sd_b", y_lab = NULL,                 title_str = NULL, y_limits = ylimits) + cold_x("Proportion cold habitat")
+p_mean_ad_b <- ab_plot(adult_sum, "mean_b", "sd_b", y_lab = NULL,                 title_str = NULL, y_limits = ylimits) + cold_x("Proportion cold habitat (%)")
 p_mean_sp_b <- ab_plot(spawn_sum, "mean_b", "sd_b", y_lab = NULL,                 title_str = NULL, y_limits = ylimits) + cold_x()
 
 
@@ -565,24 +566,24 @@ plot_scenario_diff <- function(data, metric, type = c("absolute", "relative"), y
 }
 
 # Absolute difference: Abundance
-p_ab_n       <- plot_scenario_diff(pop_sum,   "mean_n", type = "absolute", y_limits = c(0,200), title_str = "Total")
-p_ab_n_ad    <- plot_scenario_diff(adult_sum, "mean_n", type = "absolute", y_limits = c(0,200), title_str = "Adults (>200g)")
-p_ab_n_sp    <- plot_scenario_diff(spawn_sum, "mean_n", type = "absolute", y_limits = c(0,200), title_str = "Spawners")
+p_ab_n       <- plot_scenario_diff(pop_sum,   "mean_n", type = "absolute", y_limits = c(0,150), title_str = "Total")
+p_ab_n_ad    <- plot_scenario_diff(adult_sum, "mean_n", type = "absolute", y_limits = c(0,150), title_str = "Adults (>200g)")
+p_ab_n_sp    <- plot_scenario_diff(spawn_sum, "mean_n", type = "absolute", y_limits = c(0,150), title_str = "Spawners")
 
 # Absolute difference: Biomass
-p_ab_b       <- plot_scenario_diff(pop_sum,   "mean_b", type = "absolute", y_limits = c(0,250))
-p_ab_b_ad    <- plot_scenario_diff(adult_sum, "mean_b", type = "absolute", y_limits = c(0,250))
-p_ab_b_sp    <- plot_scenario_diff(spawn_sum, "mean_b", type = "absolute", y_limits = c(0,250))
+p_ab_b       <- plot_scenario_diff(pop_sum,   "mean_b", type = "absolute", y_limits = c(0,150))
+p_ab_b_ad    <- plot_scenario_diff(adult_sum, "mean_b", type = "absolute", y_limits = c(0,150))
+p_ab_b_sp    <- plot_scenario_diff(spawn_sum, "mean_b", type = "absolute", y_limits = c(0,150))
 
 # Relative difference: Abundance
-p_re_n       <- plot_scenario_diff(pop_sum,   "mean_n", "relative", y_limits = c(0,12), title_str = "Total")
-p_re_n_ad    <- plot_scenario_diff(adult_sum, "mean_n", "relative", y_limits = c(0,12), title_str = "Adults (>200g)")
-p_re_n_sp    <- plot_scenario_diff(spawn_sum, "mean_n", "relative", y_limits = c(0,12), title_str = "Spawners")
+p_re_n       <- plot_scenario_diff(pop_sum,   "mean_n", "relative", y_limits = c(0,3), title_str = "Total")
+p_re_n_ad    <- plot_scenario_diff(adult_sum, "mean_n", "relative", y_limits = c(0,3), title_str = "Adults (>200g)")
+p_re_n_sp    <- plot_scenario_diff(spawn_sum, "mean_n", "relative", y_limits = c(0,3), title_str = "Spawners")
 
 # Relative difference: Biomass
-p_re_b       <- plot_scenario_diff(pop_sum,   "mean_b", "relative", y_limits = c(0,12))
-p_re_b_ad    <- plot_scenario_diff(adult_sum, "mean_b", "relative", y_limits = c(0,12))
-p_re_b_sp    <- plot_scenario_diff(spawn_sum, "mean_b", "relative", y_limits = c(0,12))
+p_re_b       <- plot_scenario_diff(pop_sum,   "mean_b", "relative", y_limits = c(0,11))
+p_re_b_ad    <- plot_scenario_diff(adult_sum, "mean_b", "relative", y_limits = c(0,11))
+p_re_b_sp    <- plot_scenario_diff(spawn_sum, "mean_b", "relative", y_limits = c(0,11))
 
 
 ((p_ab_n + theme(axis.title.x = element_blank(), axis.text.x = element_blank())) + 
@@ -618,7 +619,7 @@ Coarse descriptors of the variation or diversity in body sizes among habitat sce
 
 ```{r}
 #| fig-width: 9
-#| fig-height: 7
+#| fig-height: 4
 
 # year specific summaries
 varwt_yr <- exp_oct1 %>% 
@@ -640,9 +641,12 @@ varwt_yr <- exp_oct1 %>%
 # summarize over years: means of year-specific summary stats. If we just calculate as year-agnostic, the ranges get messup up
 varwt_summ <- varwt_yr %>% 
   group_by(hab_type, label, prop_cold) %>%
-  summarise(mean_weight = mean(mean_weight),
-            sd_weight = mean(sd_weight), 
-            range_weight = mean(range_weight),
+  summarise(mean_mean_weight = mean(mean_weight),
+            sd_mean_weight = sd(mean_weight),
+            mean_sd_weight = mean(sd_weight), 
+            sd_sd_weight = sd(sd_weight), 
+            mean_range_weight = mean(range_weight),
+            sd_range_weight = sd(range_weight),
             cv_weight = mean(cv_weight)) %>%
   ungroup()
 
@@ -692,8 +696,8 @@ cold_x <- function(xlab = NULL) {
   list(
     scale_x_continuous(
       breaks = scen_meta$prop_cold,
-      labels = scales::label_percent(accuracy = 1),
-      limits = c(0, 1),
+      labels = scales::label_percent(accuracy = 1, suffix = ""),
+      #limits = c(0, 1),
       transform = "reverse"
     ),
     labs(x = xlab)
@@ -707,12 +711,15 @@ hab_scales <- list(
 )
 
 # plotting function
-sizevar_plot <- function(y_var, y_lab, title_str) {
+sizevar_plot <- function(y_var, y_err, y_lab, title_str) {
   p <- ggplot() + 
-  geom_point(data = varwt_yr, aes(x = prop_cold, y = .data[[y_var]], color = hab_type),
-             shape = 16, alpha = 0.5, position = position_jitterdodge(jitter.width = 0.05, dodge.width = 0.07)) + 
+  # geom_point(data = varwt_yr, aes(x = prop_cold, y = .data[[y_var]], color = hab_type),
+  #            shape = 16, alpha = 0.5, position = position_jitterdodge(jitter.width = 0.05, dodge.width = 0.07)) + 
   geom_line(data = varwt_summ, aes(x = prop_cold, y = .data[[y_var]], color = hab_type, group = hab_type),
             linewidth = 0.85, position = position_dodge(width = 0.07)) +
+  geom_errorbar(data = varwt_summ, 
+                aes(x = prop_cold, y = .data[[y_var]], ymin = pmax(0, .data[[y_var]] - .data[[y_err]]), ymax = .data[[y_var]] + .data[[y_err]], color = hab_type), 
+                width = 0.05, linewidth = 0.6, position = position_dodge(width = 0.07)) +
   geom_point(data = varwt_summ, aes(x = prop_cold, y = .data[[y_var]], fill = hab_type),
              shape = 21, size = 3, color = "black", position = position_dodge(width = 0.07)) +
   scale_color_manual(values  = hab_cols, name = "Scenario") +
@@ -724,15 +731,15 @@ sizevar_plot <- function(y_var, y_lab, title_str) {
 }
 
 # generate plots
-p1 <- sizevar_plot(y_var = "mean_weight", y_lab = "Mean weight (g)",  title_str = "(a)") + cold_x()
-p2 <- sizevar_plot(y_var = "sd_weight", y_lab = "Standard deviation of log(weights)",  title_str = "(b)") + cold_x()
-p3 <- sizevar_plot(y_var = "range_weight", y_lab = "Range of weights (g)",  title_str = "(c)") + cold_x("Proportion cold habitat")
-p4 <- sizevar_plot(y_var = "cv_weight", y_lab = "CV of weights",  title_str = "(d)") + cold_x("Proportion cold habitat")
+p1 <- sizevar_plot(y_var = "mean_mean_weight", y_err = "sd_mean_weight", y_lab = "Mean weight (g)",  title_str = "(a)") + cold_x()
+p2 <- sizevar_plot(y_var = "mean_sd_weight", y_err = "sd_sd_weight", y_lab = "Standard deviation of log(weights)",  title_str = "(b)") + cold_x("Proportion cold habitat")
+p3 <- sizevar_plot(y_var = "mean_range_weight", y_err = "sd_range_weight", y_lab = "Range of weights (g)",  title_str = "(c)") + cold_x()
+# p4 <- sizevar_plot(y_var = "cv_weight", y_lab = "CV of weights",  title_str = "(d)") + cold_x("Proportion cold habitat")
 
 # combine plots
-(p1 + p2) / (p3 + p_gini) +
+(p1 + p2 + p3) +
   plot_layout(guides = "collect") &
-  theme(legend.position = "right")
+  theme(legend.position = "bottom")
 ```
 
 Together, these panels show that warm habitat availability increases both mean body size and the diversity of body sizes (panels a–c), with somewhat complex effects on body-size inequality (panel d).
@@ -744,7 +751,7 @@ Body-size frequency distributions across habitat scenarios and cold proportions,
 
 ```{r}
 #| fig-width: 7
-#| fig-height: 6
+#| fig-height: 7
 #| label: fig-size-spectra-density
 
 # Kernel density on log10(weight) axis — one curve per hab_type per prop_cold panel
@@ -771,7 +778,7 @@ Survival function (complementary CDF): P(weight ≥ x) on log-log axes, summariz
 
 ```{r}
 #| fig-width: 7
-#| fig-height: 7
+#| fig-height: 8
 #| label: fig-size-spectra-survival
 
 # Fixed exceedance probability grid
@@ -891,8 +898,8 @@ ggplot(waa_scen, aes(x = age_class, y = mean_wt,
               alpha = 0.3, color = NA) +
   geom_line(linewidth = 1, linetype = "solid") +
   geom_point(aes(shape = hab_type), size = 2.5, shape = 16) +
-  # scale_color_manual(values = hab_cols, name = "Scenario") +
-  # scale_fill_manual(values  = hab_cols, name = "Scenario") +
+  scale_color_manual(values = scen_pal, name = "Scenario") +
+  scale_fill_manual(values  = scen_pal, name = "Scenario") +
   # scale_linetype_manual(values = hab_lty,   name = "Habitat") +
   # scale_shape_manual(  values = hab_shape,  name = "Habitat") +
   scale_x_continuous(breaks = age_breaks_scen) +
@@ -1237,7 +1244,8 @@ area_df <- cf_df |>
   filter(!(age_hab == "Cold only" & wt_hab == "Cold only")) |>
   left_join(q_ref, by = c("label", "alt_hab", "p_exceed")) |>
   group_by(label, alt_hab, age_hab, wt_hab, observed) |>
-  summarise(area = trapz_area(p_exceed, q - q_ref), .groups = "drop")
+  summarise(area = trapz_area(p_exceed, q - q_ref), .groups = "drop") %>%
+  left_join(scen_meta)
 
 frac_df <- area_df |>
   mutate(component = case_when(
@@ -1245,7 +1253,7 @@ frac_df <- area_df |>
     observed == FALSE & age_hab != "Cold only" ~ "Age structure",
     observed == FALSE & age_hab == "Cold only" ~ "Growth"
   )) |>
-  select(label, alt_hab, component, area) |>
+  select(label, scen_key, prop_cold, alt_hab, component, area) |>
   pivot_wider(names_from = component, values_from = area) |>
   mutate(`Interaction (residual)` = Total - `Age structure` - Growth) |>
   pivot_longer(c(Growth, `Age structure`, `Interaction (residual)`),
@@ -1253,9 +1261,10 @@ frac_df <- area_df |>
   mutate(
     component = factor(component, levels = c("Growth", "Age structure", "Interaction (residual)")),
     label     = factor(label, levels = levels(exp_oct1$label))
-  )
+  ) %>%
+  left_join(scen_meta)
 
-ggplot(frac_df, aes(x = label, y = area, fill = component)) +
+ggplot(frac_df, aes(x = scen_key, y = area, fill = component)) +
   geom_col(position = "stack") +
   geom_hline(yintercept = 0, linewidth = 0.4) +
   # geom_segment(
@@ -1269,7 +1278,7 @@ ggplot(frac_df, aes(x = label, y = area, fill = component)) +
     data = area_df |>
       filter(observed == TRUE, age_hab != "Cold only") |>
       mutate(label = factor(label, levels = levels(exp_oct1$label))),
-    aes(x = label, y = area),
+    aes(x = scen_key, y = area),
     inherit.aes = FALSE, shape = 18, size = 4
   ) +
   scale_fill_manual(
@@ -1277,16 +1286,17 @@ ggplot(frac_df, aes(x = label, y = area, fill = component)) +
                "Interaction (residual)" = "#B2DF8A"),
     name = "Mechanism"
   ) +
+  scale_x_discrete(limits = scen_meta$scen_key) +
   facet_wrap(~alt_hab, ncol = 1) +
   labs(
-    x = "Cold-habitat proportion",
+    x = "Cold-habitat proportion (%)",
     y = "Contribution to mean weight shift (g)",
     title = "Decomposition of size spectrum shift (area between CCDFs)",
     subtitle = "Diamond = observed shift relative to cold-only\nBars = additive decomposition; negative bars = mechanism suppresses mean weight"
   ) +
   theme_bw(base_size = 12) +
   theme(legend.position = "right", panel.grid = element_blank(),
-        axis.text.x = element_text(angle = 30, hjust = 1))
+        axis.text = element_text(color = "black"))
 ```
 
 The fractional contributions are:
@@ -1777,9 +1787,9 @@ mk_panel <- function(df, y, ylo, yhi, ylabel, tag,
     scale_fill_manual(values = hab_cols, name = "Scenario") +
     scale_color_manual(values = hab_cols, name = "Scenario") +
     # scale_shape_manual(values = hab_shp_mech,  name = "Scenario") +
-    scale_x_continuous(name   = if (show_x) "Proportion cold habitat" else NULL,
+    scale_x_continuous(name   = if (show_x) "Proportion cold habitat (%)" else NULL,
                        breaks = pc_levels_mech,
-                       labels = scales::label_percent(accuracy = 1),
+                       labels = scales::label_percent(accuracy = 1, suffix = ""),
                        transform = "reverse") +
     scale_y_continuous(limits = c(0, NA),
                        labels = if (pct) scales::label_percent(accuracy = 1)

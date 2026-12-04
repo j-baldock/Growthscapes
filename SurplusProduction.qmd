@@ -386,7 +386,7 @@ summarise_scen <- function(res, ht, pc, ac, aw, hr, pcmax_cold, pcmax_warm) {
 # Build `ibm_list_mech` (same structure as the load_scen() version above) from the
 # combined CSVs, summarising each scenario with summarise_scen(). Design metadata
 # columns are dropped from each table.
-comb_dir  <- "results/combined"
+comb_dir  <- "results/combined_full"
 meta_drop <- c("scenario", "habitat", "prop_cold", "harvest_rate", "pcmax_cold", "pcmax_warm",
                "A_cold", "A_warm", "harvestable_size", "rep", "sim_seed")
 
@@ -437,8 +437,8 @@ ibm_list_mech <- ext_df |>
                 harvest_log   = get_scen(comb$harvest_log,   scenario),
                 params        = list(harvestable_size = harvestable_size))
     summarise_scen(res,
-                   ht = unname(hab_labels[habitat]), pc = prop_cold,
-                   ac = A_cold, aw = A_warm, hr = harvest_rate,
+                   ht = unname(hab_labels[habitat]), pc = round(prop_cold, 2),
+                   ac = A_cold, aw = A_warm, hr = round(harvest_rate, 2),
                    pcmax_cold = pcmax_cold,
                    # Cold-only runs have no warm patch (matches the original load_scen() calls)
                    pcmax_warm = if (habitat == "ColdOnly") NA_real_ else pcmax_warm)
@@ -453,9 +453,9 @@ Define misc. objects:
 
 # ── Scenario metadata ─────────────────────────────────────────────────────────
 scen_meta <- tibble(
-  scen_key  = c("95", "75", "50", "25", "05"),
-  label     = c("95% cold", "75% cold", "50% cold", "25% cold", "5% cold"),
-  prop_cold = c(0.95, 0.75, 0.50, 0.25, 0.05)
+  scen_key  = c("100", "90", "80", "70", "60", "50", "40", "30", "20", "10"), #c("100", "95", "75", "50", "25", "05"),
+  label     = c("100% cold", "90% cold", "80% cold", "70% cold", "60% cold", "50% cold", "40% cold", "30% cold", "20% cold", "10% cold"), #c("100% cold", "95% cold", "75% cold", "50% cold", "25% cold", "5% cold"),
+  prop_cold = c(1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1) #c(1.00, 0.95, 0.75, 0.50, 0.25, 0.05)
 )
 
 # Experimental years dropped while age structure adjusts to harvest; used by the
@@ -464,20 +464,22 @@ sp_burn_years <- 15
 sp_first_year <- year(exp_start_date) + sp_burn_years
 
 # factor levels
-pc_levels <- c(0.95, 0.75, 0.50, 0.25, 0.05)
-pc_levels_mech <- c(0.95, 0.75, 0.50, 0.25, 0.05)
-pc_labels_mech <- c("95% cold","75% cold","50% cold","25% cold","5% cold")
+pc_levels <- c(1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1) #c(1.00, 0.95, 0.75, 0.50, 0.25, 0.05)
+pc_levels_mech <- c(1.0, 0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2, 0.1) #c(1.00, 0.95, 0.75, 0.50, 0.25, 0.05)
+pc_labels_mech <- c("100% cold", "90% cold", "80% cold", "70% cold", "60% cold", "50% cold", "40% cold", "30% cold", "20% cold", "10% cold") #c("100% cold", "95% cold", "75% cold", "50% cold", "25% cold", "5% cold")
 
-hr_levels <- c(0.00, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90)
-hr_levels_mech <- c(0.00, 0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90)
-hr_labels_mech <- c("0%","10%","20%","30%","40%","50%","60%","70%","80%","90%")
+hr_levels <- c(0.00, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 
+               0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95)
+hr_levels_mech <- c(0.00, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 
+                    0.50, 0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90, 0.95)
+hr_labels_mech <- c("0%" , "5%", "10%", "15%", "20%", "25%", "30%", "35%", "40%", "45%", 
+                    "50%", "55%", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%")
 
 # Palette keys must match levels(age0_ts$harvest_rate)
-cols <- hcl.colors(13, "inferno", rev = TRUE)
-hr_pal <- c("0%"  = "grey70", "10%" = cols[2], "20%" = cols[3], "30%" = cols[4],
-            "40%" = cols[5], "50%" = cols[6], "55%" = cols[7], "60%" = cols[8],
-            "65%" = cols[9], "70%" = cols[10], "75%" = cols[11], "80%" = cols[12],
-            "90%" = cols[13])
+# 0% is grey20; the 19 non-zero levels span inferno (light to dark with increasing harvest),
+# trimming the extreme ends so the palest yellow and near-black are avoided
+cols <- hcl.colors(20, "inferno", rev = TRUE)[2:20]
+hr_pal <- c("0%" = "grey70", setNames(cols, hr_labels_mech[-1]))
 
 # color palette for prop_cold
 # scen_pal <- setNames(
@@ -813,7 +815,7 @@ ggplot(ratio_df, aes(x = harvest_rate, y = mean_n_all, color = harvest_rate_fact
 
 ```{r}
 #| fig-width: 9
-#| fig-height: 3.5
+#| fig-height: 7
 
 ggplot(ratio_df, aes(x = harvest_rate, y = mean_n_all)) +
   geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
@@ -828,7 +830,7 @@ ggplot(ratio_df, aes(x = harvest_rate, y = mean_n_all)) +
   theme_bw() +
   theme(panel.grid = element_blank(), legend.position = "top",
         axis.text.x = element_text(angle = 45, hjust = 1)) +
-  facet_wrap(~ prop_cold_fact, nrow = 1)
+  facet_wrap(~ prop_cold_fact, nrow = 2)
 ```
 
 
@@ -854,7 +856,7 @@ ggplot(ratio_df, aes(x = harvest_rate, y = mean_n_end, color = harvest_rate_fact
 
 ```{r}
 #| fig-width: 9
-#| fig-height: 3.5
+#| fig-height: 7
 
 ggplot(ratio_df, aes(x = harvest_rate, y = mean_n_end)) +
   geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
@@ -869,7 +871,7 @@ ggplot(ratio_df, aes(x = harvest_rate, y = mean_n_end)) +
   theme_bw() +
   theme(panel.grid = element_blank(), legend.position = "top",
         axis.text.x = element_text(angle = 45, hjust = 1)) +
-  facet_wrap(~ prop_cold_fact, nrow = 1)
+  facet_wrap(~ prop_cold_fact, nrow = 2)
 ```
 
 End/start recruitment ratio, faceted by habitat type and proportion cold:
@@ -1212,14 +1214,15 @@ sp_all_years  <- tibble(yr = seq(year(exp_start_date),
 # so budget years are shifted to start at the experiment start year, matching the harvest runs
 sp_bud_ts <- purrr::map_dfr(ibm_list_mech, \(scen) {
   scen$budget |>
-    mutate(yr = yr - (min(yr) - year(exp_start_date))) |>
+    # Only shift budgets that start after the experiment start; full-length budgets (e.g. 2001-2099) keep their calendar years
+    mutate(yr = yr - max(0L, min(yr) - year(exp_start_date))) |>
     right_join(sp_all_years, by = "yr") |>
     mutate(across(-yr, \(x) replace_na(x, 0)),
            hab_type          = factor(scen$ht, levels = c("Cold only", "Cold + Warm", "Cold + Warm (high P)")),
-           prop_cold         = scen$pc,
+           prop_cold         = round(scen$pc, digits = 2),
            prop_cold_fact    = factor(pc_labels_mech[match(scen$pc, pc_levels_mech)],
                                       levels = pc_labels_mech),
-           harvest_rate      = scen$hr,
+           harvest_rate      = round(scen$hr, digits = 2),
            harvest_rate_fact = factor(scen$hr, levels = hr_levels_mech, labels = hr_labels_mech))
 }) |>
   rename(B_t = B, B_t1 = B_next, G = G_gross) |>
@@ -1247,7 +1250,7 @@ Mean surplus production against mean exploitable biomass across harvest rates, o
 
 ```{r}
 #| fig-width: 9
-#| fig-height: 5
+#| fig-height: 7
 
 # Unfished equilibrium biomass B0: mean exploitable biomass in the zero-harvest baseline runs over
 # the retained years. Equilibrium diagnostics are in the baseline check below.
@@ -1476,7 +1479,7 @@ sp_bud_summ |>
 Surplus production by habitat scenario relative to the cold-only scenario at the same harvest rate and cold proportion, split by source ($$\Delta SP = \Delta G + \Delta R - \Delta M - \Delta L$$). This shows whether warm habitat adds production through faster growth of existing fish, more fish growing into the stock, or lower natural mortality.
 
 ```{r}
-#| fig-width: 7
+#| fig-width: 9
 #| fig-height: 6
 
 sp_bud_summ |>
@@ -1490,11 +1493,13 @@ sp_bud_summ |>
   mutate(component = factor(component, levels = c("G", "R", "-M", "-L"),
                             labels = c("Growth", "Recruitment", "Natural mortality (sign flipped)",
                                        "Spawning loss (sign flipped)"))) |>
-  ggplot(aes(x = factor(harvest_rate, levels = hr_levels_mech, labels = hr_labels_mech),
+  ggplot(aes(x = factor(harvest_rate, levels = hr_levels_mech, labels = hr_levels_mech),
              y = delta, fill = component)) +
-  geom_col(width = 0.8) +
+  geom_col(width = 1) +
   geom_hline(yintercept = 0, color = "grey40") +
   scale_fill_brewer(palette = "Set2", name = NULL) +
+  # Label every 4th harvest level (0, 20, 40, 60, 80%) to reduce crowding
+  scale_x_discrete(breaks = hr_levels_mech[seq(1, length(hr_levels_mech), by = 4)]) +
   labs(x = "Harvest rate", y = "Change in surplus production vs. cold only (kg/yr)") +
   theme_bw(base_size = 11) +
   theme(panel.grid = element_blank(),

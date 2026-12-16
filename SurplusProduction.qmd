@@ -13,6 +13,7 @@ library(patchwork)
 library(scales)
 library(ggrepel)
 library(ggtext)
+library(DT)
 
 
 source("source_files/Functions.R")
@@ -26,7 +27,7 @@ source("source_files/ScenarioDefs.R")
 
 ## Setup
 
-Load relevant .rds objects and bind directly into a list. Most outputs come from the summary objects (`ibm_summary`, `spawn_log`, `harvest_log`). The annual biomass budget of the exploitable stock comes from the loop's `stock_daily` table (`budget_from_stock_daily()`), and the new-entrant spawner fraction from `fish_registry$cross_day`, so the individual-level `ibm_long` is not needed. A helper function frees each `res` object as soon as it is processed.
+Load relevant .rds objects and bind directly into a list. Most outputs come from the summary objects (`ibm_summary`, `spawn_log`, `harvest_log`). Results include 5 replicate runs (seeds) of every scenario; each element of `ibm_list_mech` is one scenario x replicate (`rep`). Each combined table is summarised and freed before the next one is read, because the multiseed tables are large. The annual biomass budget of the exploitable stock comes from the loop's `stock_daily` table (`budget_from_stock_daily()`), and the new-entrant spawner fraction from `fish_registry$cross_day`, so the individual-level `ibm_long` is not needed. A helper function frees each `res` object as soon as it is processed.
 ```{r}
 #| cache: false
 
@@ -145,10 +146,10 @@ compute_spawners <- function(spawn_log, fish_registry, habitat_df, first_date,
 #   summarise_scen(res, ht, pc, ac, aw, hr, pcmax_cold, pcmax_warm)
 # }
 
-# `res` needs: ibm_summary, spawn_log, habitat_df (date, doy, dayofsim), stock_daily,
-# fish_registry (pid, birth_dayofsim, cross_day), harvest_log, params$harvestable_size
-summarise_scen <- function(res, ht, pc, ac, aw, hr, pcmax_cold, pcmax_warm) {
-  sm <- res$ibm_summary |>
+# The multiseed tables are large, so each combined table is summarised on its own (see the
+# loading code below) instead of building a full `res` object per run. Summaries from ibm_summary:
+summ_ibm <- function(ibm_summary) {
+  sm <- ibm_summary |>
     filter(date >= exp_start_date)
 
   sm_oct1 <- sm |> filter(month(date) == 10, day(date) == 1)
@@ -183,24 +184,16 @@ summarise_scen <- function(res, ht, pc, ac, aw, hr, pcmax_cold, pcmax_warm) {
     group_by(yr = year(date)) |>
     summarise(n_age0 = sum(n_alive), biom_age0 = sum(biomass_g), .groups = "drop")
 
-  fry_annual <- res$spawn_log |>
-    mutate(date = res$habitat_df$date[dayofsim]) |>
+  list(oct1_waa = oct1_waa, oct1_adult = oct1_adult, age0_nov1 = age0_nov1)
+}
+
+# Annual fry birth counts from the spawn log (experimental period)
+summ_fry <- function(spawn_log, habitat_df) {
+  spawn_log |>
+    mutate(date = habitat_df$date[dayofsim]) |>
     filter(date >= exp_start_date) |>
     group_by(yr = year(date)) |>
     summarise(n_fry = sum(n_offspring), .groups = "drop")
-
-  # Size at which fish become harvestable in this run (falls back to 50 g if not recorded)
-  hsize <- res$params$harvestable_size %||% 50
-
-  list(oct1_waa = oct1_waa, oct1_adult = oct1_adult,
-       age0_nov1 = age0_nov1, fry_annual = fry_annual,
-       budget = budget_from_stock_daily(res$stock_daily),
-       spawners = compute_spawners(res$spawn_log, res$fish_registry,
-                                   res$habitat_df, exp_start_date),
-       harvestable_size = hsize,
-       harvest = res$harvest_log, spawn_log = res$spawn_log,
-       ht = ht, pc = pc, ac = ac, aw = aw, hr = hr,
-       pcmax_cold = pcmax_cold, pcmax_warm = pcmax_warm)
 }
 
 
@@ -382,11 +375,11 @@ summarise_scen <- function(res, ht, pc, ac, aw, hr, pcmax_cold, pcmax_warm) {
 # )
 
 
-# ── Load combined CSVs (written by ProcessScenarios.R) ────────────────────────
-# Build `ibm_list_mech` (same structure as the load_scen() version above) from the
-# combined CSVs, summarising each scenario with summarise_scen(). Design metadata
-# columns are dropped from each table.
-comb_dir  <- "results/combined_full"
+# ── Load combined tables (written by ProcessScenarios.R) ──────────────────────
+# Build `ibm_list_mech` (one element per scenario x replicate) from the combined multiseed
+# tables. Each table is read, summarised per scenario and then freed before the next one is
+# read, so the large tables (ibm_summary, stock_daily) are never in memory together.
+comb_dir  <- "results/combined_multiseed"
 meta_drop <- c("scenario", "habitat", "prop_cold", "harvest_rate", "pcmax_cold", "pcmax_warm",
                "A_cold", "A_warm", "harvestable_size", "rep", "sim_seed")
 
@@ -399,26 +392,19 @@ read_comb <- function(name, cols = NULL) {
 
 hab_labels <- c(ColdOnly = "Cold only", ColdWarm = "Cold + Warm", ColdWarmHighP = "Cold + Warm (high P)")
 
-# One row per scenario (filter here to subset); ordered by habitat, prop_cold (desc), harvest rate
+# One row per scenario x replicate (filter here to subset); ordered by habitat, prop_cold (desc),
+# harvest rate, replicate
 ext_df <- read_comb("extinct") |>
-  arrange(factor(habitat, levels = names(hab_labels)), desc(prop_cold), harvest_rate)
+  arrange(factor(habitat, levels = names(hab_labels)), desc(prop_cold), harvest_rate, rep)
+scen_ids <- ext_df$scenario
 
-# Split a combined table into a per-scenario list (NULL if the file was not written)
+# Split a combined table into a per-scenario list (empty list if the file was not written)
 split_comb <- function(name, cols = NULL) {
   d <- read_comb(name, cols)
   if (is.null(d)) return(list())
-  d <- filter(d, scenario %in% ext_df$scenario)
+  d <- filter(d, scenario %in% scen_ids)
   split(select(d, -any_of(meta_drop)), d$scenario)
 }
-
-comb <- list(
-  ibm_summary   = split_comb("ibm_summary"),
-  spawn_log     = split_comb("spawn_log"),
-  stock_daily   = split_comb("stock_daily"),
-  habitat_df    = split_comb("habitat_df", c("date", "doy", "dayofsim")),
-  fish_registry = split_comb("fish_registry", c("pid", "birth_dayofsim", "cross_day")),
-  harvest_log   = split_comb("harvest_log")
-)
 
 # Extinct runs (and runs with no harvest) have empty tables, which ProcessScenarios.R does not
 # write. Return a zero-row table with the same columns as another scenario's (NULL if none).
@@ -426,24 +412,43 @@ get_scen <- function(tbl_list, scenario) {
   tbl_list[[scenario]] %||% if (length(tbl_list)) dplyr::slice(tbl_list[[1]], 0)
 }
 
+# Per-scenario summaries, one combined table at a time
+ibm_parts <- local({
+  tl <- split_comb("ibm_summary")
+  setNames(purrr::map(scen_ids, \(sc) summ_ibm(get_scen(tl, sc))), scen_ids)
+})
+budget_parts <- local({
+  tl <- split_comb("stock_daily")
+  setNames(purrr::map(scen_ids, \(sc) budget_from_stock_daily(get_scen(tl, sc))), scen_ids)
+})
+invisible(gc())
+
+habitat_tl <- split_comb("habitat_df", c("date", "doy", "dayofsim"))
+registry_tl <- split_comb("fish_registry", c("pid", "birth_dayofsim", "cross_day"))
+harvest_tl <- split_comb("harvest_log")
+spawn_tl   <- split_comb("spawn_log")
+
 ibm_list_mech <- ext_df |>
   purrr::pmap(\(scenario, habitat, prop_cold, harvest_rate, pcmax_cold, pcmax_warm,
-                A_cold, A_warm, harvestable_size, ...) {
-    res <- list(ibm_summary   = get_scen(comb$ibm_summary,   scenario),
-                spawn_log     = get_scen(comb$spawn_log,     scenario),
-                stock_daily   = get_scen(comb$stock_daily,   scenario),
-                habitat_df    = get_scen(comb$habitat_df,    scenario),
-                fish_registry = get_scen(comb$fish_registry, scenario),
-                harvest_log   = get_scen(comb$harvest_log,   scenario),
-                params        = list(harvestable_size = harvestable_size))
-    summarise_scen(res,
-                   ht = unname(hab_labels[habitat]), pc = round(prop_cold, 2),
-                   ac = A_cold, aw = A_warm, hr = round(harvest_rate, 2),
-                   pcmax_cold = pcmax_cold,
-                   # Cold-only runs have no warm patch (matches the original load_scen() calls)
-                   pcmax_warm = if (habitat == "ColdOnly") NA_real_ else pcmax_warm)
+                A_cold, A_warm, harvestable_size, rep, ...) {
+    spawn_log  <- get_scen(spawn_tl,   scenario)
+    habitat_df <- get_scen(habitat_tl, scenario)
+    c(ibm_parts[[scenario]],
+      list(fry_annual = summ_fry(spawn_log, habitat_df),
+           budget     = budget_parts[[scenario]],
+           spawners   = compute_spawners(spawn_log, get_scen(registry_tl, scenario),
+                                         habitat_df, exp_start_date),
+           harvestable_size = harvestable_size,
+           harvest    = get_scen(harvest_tl, scenario),
+           spawn_log  = spawn_log,
+           scenario   = scenario, rep = rep,
+           ht = unname(hab_labels[habitat]), pc = round(prop_cold, 2),
+           ac = A_cold, aw = A_warm, hr = round(harvest_rate, 2),
+           pcmax_cold = pcmax_cold,
+           # Cold-only runs have no warm patch (matches the original load_scen() calls)
+           pcmax_warm = if (habitat == "ColdOnly") NA_real_ else pcmax_warm))
   })
-rm(comb)
+rm(ibm_parts, budget_parts, habitat_tl, registry_tl, harvest_tl, spawn_tl)
 ```
 
 
@@ -512,6 +517,7 @@ sp_spawn_ts <- purrr::map_dfr(ibm_list_mech, \(scen) {
     left_join(age0_oct1, by = "yr") |>
     replace_na(list(age0_oct1 = 0)) |>
     mutate(hab_type          = factor(scen$ht, levels = c("Cold only", "Cold + Warm", "Cold + Warm (high P)")),
+           rep               = scen$rep,
            prop_cold         = scen$pc,
            prop_cold_fact    = factor(pc_labels_mech[match(scen$pc, pc_levels_mech)],
                                       levels = pc_labels_mech),
@@ -522,28 +528,39 @@ sp_spawn_ts <- purrr::map_dfr(ibm_list_mech, \(scen) {
   filter(yr >= sp_first_year,
          yr <= year(exp_start_date) + base_params$nyears_experiment - 1L)
 
-sp_spawn_summ <- sp_spawn_ts |>
-  group_by(hab_type, prop_cold, prop_cold_fact, harvest_rate, harvest_rate_fact) |>
+sp_metrics <- c("fry", "age0_oct1", "n_spawners", "spawn_biom_kg", "mean_wt", "mean_age", "frac_new")
+
+# Mean and SD among years within each replicate
+sp_spawn_rep <- sp_spawn_ts |>
+  group_by(hab_type, prop_cold, prop_cold_fact, harvest_rate, harvest_rate_fact, rep) |>
   summarise(n_yr = n(),
-            across(c(fry, age0_oct1, n_spawners, spawn_biom_kg, mean_wt, mean_age, frac_new),
-                   list(mean = mean, sd = sd), .names = "{.col}_{.fn}"),
+            across(all_of(sp_metrics), list(mean = mean, sd = sd), .names = "{.col}_{.fn}"),
             .groups = "drop")
 
-sp_spawn_summ |>
+# Mean among replicates of the within-replicate (among-year) means
+sp_spawn_summ <- sp_spawn_rep |>
+  group_by(hab_type, prop_cold, prop_cold_fact, harvest_rate, harvest_rate_fact) |>
+  summarise(n_rep = n(),
+            across(ends_with("_mean"), mean),
+            .groups = "drop")
+
+datatable(sp_spawn_summ |>
   # filter(hab_type == "Cold only") |>
   transmute(`Prop. cold` = prop_cold_fact, E = harvest_rate,
             `Spawners/yr` = round(n_spawners_mean, 1),
             `Spawner biomass (kg)` = round(spawn_biom_kg_mean, 1),
             `Mean weight (g)` = round(mean_wt_mean), `Mean age (yr)` = round(mean_age_mean, 1),
-            `Fraction new` = round(frac_new_mean, 2), `Fry/yr` = round(fry_mean)) |>
-  knitr::kable(caption = "Cold-only scenarios; other habitat types are in the figure below.")
+            `Fraction new` = round(frac_new_mean, 2), `Fry/yr` = round(fry_mean)),
+  caption = "Mean among replicates of among-year means; all habitat types and cold proportions are shown. Replicate-level values are plotted in the figure below.")
 ```
 
 ```{r}
 #| fig-width: 10
 #| fig-height: 8
 
-sp_spawn_summ |>
+# One line per replicate (5 per habitat x cold proportion); values are among-year means.
+# SD ribbons are omitted here because 30 habitat x cold-proportion combinations overlap.
+sp_spawn_rep |>
   pivot_longer(c(fry_mean, age0_oct1_mean, n_spawners_mean, spawn_biom_kg_mean,
                  mean_wt_mean, mean_age_mean, frac_new_mean),
                names_to = "metric", values_to = "value") |>
@@ -554,9 +571,9 @@ sp_spawn_summ |>
                                     "Spawners (N/yr)", "Spawner biomass (kg)",
                                     "Mean spawner weight (g)", "Mean spawner age (yr)",
                                     "Fraction new entrants"))) |>
-  ggplot(aes(x = harvest_rate, y = value, color = hab_type, linetype = prop_cold_fact)) +
-  geom_line() +
-  geom_point(size = 1.8, shape = 16) +
+  ggplot(aes(x = harvest_rate, y = value, color = hab_type, linetype = prop_cold_fact,
+             group = interaction(hab_type, prop_cold_fact, rep))) +
+  geom_line(linewidth = 0.3, alpha = 0.6) +
   scale_color_manual(values = hab_cols, name = NULL) +
   scale_linetype_discrete(name = NULL) +
   scale_y_continuous(limits = c(0, NA)) +
@@ -567,16 +584,19 @@ sp_spawn_summ |>
 ```
 
 
-Comparing the fry and Oct 1 age-0 panels shows how much the first-summer bottleneck removes. Fry numbers are two to three orders of magnitude larger than age-0 abundance on Oct 1. Age-0 abundance is nearly constant (about 80 fish in the runs loaded here) across harvest rates, and similar across habitat types, while fry production falls roughly tenfold. Fry-to-age-0 survival therefore rises with harvest rate, as the same bottleneck is filled from a smaller fry supply. Age-0 abundance would be expected to fall only once fry production drops below what is needed to fill it.
+Comparing the fry and Oct 1 age-0 panels shows how much the first-summer bottleneck removes. Fry numbers are one to two orders of magnitude larger than age-0 abundance on Oct 1. The median fry-to-age-0 ratio among runs is about 19 (cold only), 61 (cold + warm) and 74 (cold + warm, high P) with no harvest. Age-0 abundance depends mainly on the cold-habitat proportion and much less on harvest: with no harvest it ranges from about 14 to 142 fish across cold proportions in the cold-only runs, and from about 29 to 136 in the warm scenarios. Fry production falls steeply with harvest rate, by a factor of about 3.4 from E = 0 to 0.5 in the cold-only runs and about 2 in the warm scenarios. Age-0 abundance responds in the opposite direction in the two groups. It drops to about two-thirds of its unharvested value in the cold-only runs (0.63 to 0.69 across cold proportions), but is roughly unchanged or somewhat higher in the warm scenarios (median 1.16 for cold + warm and 1.26 for high P, with ranges of 0.87 to 1.46 and 0.94 to 1.36). Fry-to-age-0 survival therefore rises with harvest rate, as the same bottleneck is filled from a smaller fry supply, and falls to a median of about 6 to 8 at E = 0.9 in the warm scenarios. At E = 0.9, age-0 abundance in the warm scenarios is only 14 to 84% (cold + warm) or 33 to 182% (high P) of its unharvested value, so the bottleneck stops buffering recruitment only where fry are scarce enough that they can no longer fill it.
 
-Annual age-0 abundance on Oct 1 against annual fry production, pooled across harvest rates (one point per run-year). If the first-summer bottleneck caps recruitment, age-0 abundance should be flat in fry production and decline only where fry become too scarce to fill it. Triangles mark harvest rates above 0.70, which produce the lowest fry numbers.
+The 5 replicates agree closely on these patterns. The coefficient of variation among replicate means has a median of about 2.7% for fry and 1.7% for age-0 abundance, and a 90th percentile of about 10% and 8%. Only 36 habitat, cold-proportion and harvest-rate combinations exceed 15% for fry. *Caveat:* cold-only runs lose all spawners at high harvest rates (roughly 0.6 to 0.85, depending on cold proportion), and replicates drop out one by one before that. At 20% cold only 3 or 4 of 5 replicates remain at E = 0.6 to 0.7, and none remain beyond that. Means at those rates describe only the replicates that persisted, so they are biased toward the more resilient runs and are not directly comparable with the lower harvest rates.
+
+Annual age-0 abundance on Oct 1 against annual fry production, pooled across harvest rates (one point per replicate-year). If the first-summer bottleneck caps recruitment, age-0 abundance should be flat in fry production and decline only where fry become too scarce to fill it. Triangles mark harvest rates above 0.70, which produce the lowest fry numbers.
 
 ```{r}
 #| fig-width: 10
 #| fig-height: 9
 
+# One point per replicate-year (5 replicates pooled)
 ggplot(sp_spawn_ts, aes(x = fry, y = age0_oct1, color = harvest_rate_fact)) +
-  geom_point(alpha = 1, size = 1.5) +
+  geom_point(alpha = 0.5, size = 1.2) +
   scale_color_manual(values = hr_pal, name = "Harvest rate") +
   # scale_shape_manual(values = c(`FALSE` = 16, `TRUE` = 17), name = NULL,
   #                    labels = c("E <= 0.70", "E > 0.70")) +
@@ -588,7 +608,7 @@ ggplot(sp_spawn_ts, aes(x = fry, y = age0_oct1, color = harvest_rate_fact)) +
   facet_grid(prop_cold_fact ~ hab_type)
 ```
 
-Fry production and spawning biomass fall steeply with harvest rate, while recruitment of biomass into the exploitable stock (R in the budget below) changes little. This is consistent with a juvenile bottleneck that a small spawning stock can saturate. Harvest also shifts spawners toward younger fish and, as harvest rate rises, toward fish that were never exposed to harvest. Each scenario is a single run, so non-monotonic steps between neighboring harvest rates may reflect run-to-run variation, not real structure.
+Fry production and spawning biomass fall steeply with harvest rate, while recruitment of biomass into the exploitable stock (R in the budget below) changes little. This is consistent with a juvenile bottleneck that a small spawning stock can saturate. Harvest also shifts spawners toward younger fish and, as harvest rate rises, toward fish that were never exposed to harvest. Each scenario was run with 5 replicate seeds, and the replicate lines show how much of any step between neighboring harvest rates reflects run-to-run variation rather than real structure.
 
 
 ### Compensatory growth
@@ -603,7 +623,8 @@ exp_oct1_hr <- purrr::map_dfr(ibm_list_mech, function(scen) {
   scen$oct1_waa |>
     mutate(hab_type = scen$ht, 
            prop_cold = scen$pc,
-           hr = scen$hr) %>%
+           hr = scen$hr,
+           rep = scen$rep) %>%
     mutate(hab_type = factor(hab_type, levels = c("Cold only", "Cold + Warm", "Cold + Warm (high P)")),
            prop_cold = factor(prop_cold, levels = pc_levels))
 }) |>
@@ -619,7 +640,8 @@ waa_hr <- exp_oct1_hr |>
   mutate(ss_within = (n - 1) * replace_na(sd_weight, 0)^2,
          ss_mean   = n * mean_weight^2,
          wt_sum    = n * mean_weight) |>
-  group_by(hab_type, prop_cold, prop_cold_fact, harvest_rate_fact, hr, age_class) |>
+  # Within each replicate (seed)
+  group_by(hab_type, prop_cold, prop_cold_fact, harvest_rate_fact, hr, rep, age_class) |>
   # Pool the per-year (n, mean, sd) summaries into an overall mean and sd
   summarise(
     n       = sum(n),
@@ -632,39 +654,38 @@ waa_hr <- exp_oct1_hr |>
 
 age_breaks_hr <- sort(unique(waa_hr$age_class))
 
-p1 <- ggplot(waa_hr, aes(x = age_class, y = mean_wt,
-                    color = harvest_rate_fact, fill = harvest_rate_fact)) +
-  geom_ribbon(aes(ymin = pmax(0, mean_wt - sd_wt), ymax = mean_wt + sd_wt),
-              alpha = 0.12, color = NA) +
-  geom_line(linewidth = 1) +
-  geom_point(size = 2.5, shape = 16) +
+# One line per replicate (5 per harvest rate). SD ribbons are omitted because 20 harvest rates x
+# 5 replicates overlap too much; sd_wt (among individuals, pooled across years) is in waa_hr.
+p1 <- ggplot(waa_hr, aes(x = age_class, y = mean_wt, color = harvest_rate_fact,
+                         group = interaction(harvest_rate_fact, rep))) +
+  geom_line(linewidth = 0.3, alpha = 0.7) +
   scale_color_manual(values = hr_pal, name = "Harvest rate") +
   scale_fill_manual(values  = hr_pal, name = "Harvest rate") +
   scale_x_continuous(breaks = age_breaks_hr) +
   labs(
     x = "Age class (years)", y = "Mean weight (g)",
-    title = "Mean weight-at-age by harvest rate (Oct 1, experimental period)"
+    title = "Mean weight-at-age by harvest rate (Oct 1, experimental period)",
+    subtitle = "One line per replicate"
   ) +
   theme_bw(base_size = 12) +
   theme(legend.position = "right", panel.grid = element_blank()) +
   facet_grid(prop_cold_fact~hab_type)
 
 
-# Relative difference vs. 0% harvest baseline
+# Relative difference vs. 0% harvest baseline (same replicate seed)
 baseline_waa <- waa_hr |>
   filter(hr == 0) |>
-  select(hab_type, prop_cold_fact, age_class, baseline_wt = mean_wt)
+  select(hab_type, prop_cold_fact, rep, age_class, baseline_wt = mean_wt)
 
 waa_hr_rd <- waa_hr |>
   filter(hr > 0) |>
-  left_join(baseline_waa, by = c("hab_type", "prop_cold_fact", "age_class")) |>
+  left_join(baseline_waa, by = c("hab_type", "prop_cold_fact", "rep", "age_class")) |>
   mutate(rel_diff = (mean_wt - baseline_wt) / baseline_wt)
 
-p2 <- ggplot(waa_hr_rd, aes(x = age_class, y = rel_diff,
-                       color = harvest_rate_fact, group = harvest_rate_fact)) +
+p2 <- ggplot(waa_hr_rd, aes(x = age_class, y = rel_diff, color = harvest_rate_fact,
+                            group = interaction(harvest_rate_fact, rep))) +
   geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
-  geom_line(linewidth = 1) +
-  geom_point(size = 2.5, shape = 16) +
+  geom_line(linewidth = 0.3, alpha = 0.7) +
   scale_color_manual(values = hr_pal, name = "Harvest rate") +
   scale_x_continuous(breaks = age_breaks_hr) +
   scale_y_continuous(labels = scales::label_percent(accuracy = 1)) +
@@ -677,6 +698,7 @@ p2 <- ggplot(waa_hr_rd, aes(x = age_class, y = rel_diff,
   facet_grid(prop_cold_fact~hab_type)
 
 
+# Each box pools age classes and replicates
 p3 <- ggplot(waa_hr_rd, aes(x = hr, y = rel_diff, color = harvest_rate_fact, fill = harvest_rate_fact, group = harvest_rate_fact)) +
   geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
   # geom_line(linewidth = 1) +
@@ -719,7 +741,8 @@ The number of fry produced is a function of adult size and abundance (fecundity)
 
 # ── Annual age-0 recruitment time series ─────────────────────────────────────
 # Zero-fill missing years so post-crash scenarios contribute zeros for the
-# remainder of the experimental period rather than being silently excluded.
+# remainder of the experimental period rather than being silently excluded. Each
+# replicate (seed) is a separate run, so replicates that crash are zero-filled individually.
 all_exp_years <- tibble(
   yr = seq(year(exp_start_date),
            year(exp_start_date) + base_params$nyears_experiment - 1L)
@@ -732,6 +755,7 @@ get_annual_age0 <- function(scen) {
     replace_na(list(n_age0 = 0L)) |>
     mutate(
       hab_type          = scen$ht,
+      rep               = scen$rep,
       prop_cold         = scen$pc,
       harvest_rate      = scen$hr,
       harvest_rate_fact = factor(scen$hr,
@@ -756,6 +780,7 @@ n_exp   <- nrow(all_exp_years)
 first10 <- all_exp_years$yr[1:20]
 last10  <- all_exp_years$yr[(n_exp - 19):n_exp]
 
+# Per replicate (seed): means and SDs among years
 ratio_df <- age0_ts |>
   mutate(period = case_when(
     yr %in% first10 ~ "start",
@@ -763,15 +788,15 @@ ratio_df <- age0_ts |>
     TRUE            ~ NA_character_
   )) |>
   filter(!is.na(period)) |>
-  group_by(hab_type, prop_cold, prop_cold_fact, harvest_rate, harvest_rate_fact, period) |>
+  group_by(hab_type, prop_cold, prop_cold_fact, harvest_rate, harvest_rate_fact, rep, period) |>
   summarise(mean_n = mean(n_age0), sd_n = sd(n_age0), .groups = "drop") |>
   pivot_wider(names_from = period, values_from = c(mean_n, sd_n)) |>
   mutate(ratio = mean_n_end / mean_n_start) |>
   left_join(
     age0_ts |>
-      group_by(hab_type, prop_cold, prop_cold_fact, harvest_rate, harvest_rate_fact) |>
+      group_by(hab_type, prop_cold, prop_cold_fact, harvest_rate, harvest_rate_fact, rep) |>
       summarise(mean_n_all = mean(n_age0), sd_n_all = sd(n_age0), .groups = "drop"),
-    by = c("hab_type", "prop_cold", "prop_cold_fact", "harvest_rate", "harvest_rate_fact")
+    by = c("hab_type", "prop_cold", "prop_cold_fact", "harvest_rate", "harvest_rate_fact", "rep")
   )
 ```
 
@@ -780,8 +805,9 @@ Age-0 abundance time series, faceted by habitat type and proportion cold habitat
 #| fig-width: 9
 #| fig-height: 9
 
+# Thin lines are individual replicates; the smooth pools the replicates of each harvest rate
 ggplot(age0_ts, aes(x = yr, y = n_age0, color = harvest_rate_fact)) +
-  geom_line(alpha = 0.3) +
+  geom_line(aes(group = interaction(harvest_rate_fact, rep)), linewidth = 0.2, alpha = 0.2) +
   geom_smooth(linewidth = 0.8, se = FALSE) +
   scale_color_manual(values = hr_pal, name = "Harvest rate") +
   scale_x_continuous(name = "Year") +
@@ -798,10 +824,11 @@ Mean recruitment (all years), faceted by habitat type and proportion cold:
 #| fig-width: 7
 #| fig-height: 7
 
-ggplot(ratio_df, aes(x = harvest_rate, y = mean_n_all, color = harvest_rate_fact)) +
+# One point per replicate (dodged); error bars = +/- 1 SD among years within the replicate
+ggplot(ratio_df, aes(x = harvest_rate, y = mean_n_all, color = harvest_rate_fact, group = rep)) +
   geom_errorbar(aes(ymin = pmax(0, mean_n_all - sd_n_all), ymax = mean_n_all + sd_n_all),
-                width = 0.025, linewidth = 0.6) +
-  geom_point(size = 3) +
+                width = 0.012, linewidth = 0.3, position = position_dodge(width = 0.03)) +
+  geom_point(size = 0.8, position = position_dodge(width = 0.03)) +
   scale_color_manual(values = hr_pal, name = "Harvest rate") +
   scale_y_continuous(name = "Mean recruitment, all years") +
   coord_cartesian(ylim = c(0, NA)) +
@@ -817,11 +844,13 @@ ggplot(ratio_df, aes(x = harvest_rate, y = mean_n_all, color = harvest_rate_fact
 #| fig-width: 9
 #| fig-height: 7
 
-ggplot(ratio_df, aes(x = harvest_rate, y = mean_n_all)) +
+# One line per replicate; ribbon = +/- 1 SD among years
+ggplot(ratio_df, aes(x = harvest_rate, y = mean_n_all, color = hab_type, fill = hab_type,
+                     group = interaction(hab_type, rep))) +
   geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
-  geom_errorbar(aes(ymin = pmax(0, mean_n_all - sd_n_all), ymax = mean_n_all + sd_n_all, color = hab_type),
-                width = 0.05, linewidth = 0.6, position = position_dodge(width = 0.03)) +
-  geom_point(aes(fill = hab_type), shape = 21, size = 3, position = position_dodge(width = 0.03)) +
+  geom_ribbon(aes(ymin = pmax(0, mean_n_all - sd_n_all), ymax = mean_n_all + sd_n_all),
+              alpha = 0.1, color = NA) +
+  geom_line(linewidth = 0.4) +
   scale_fill_manual(values = hab_cols, name = "Habitat type") +
   scale_color_manual(values = hab_cols, name = "Habitat type") +
   scale_y_continuous(name = "Mean recruitment, all years") +
@@ -839,10 +868,10 @@ Mean recruitment over final 10 years, faceted by habitat type and proportion col
 #| fig-width: 7
 #| fig-height: 7
 
-ggplot(ratio_df, aes(x = harvest_rate, y = mean_n_end, color = harvest_rate_fact)) +
+ggplot(ratio_df, aes(x = harvest_rate, y = mean_n_end, color = harvest_rate_fact, group = rep)) +
   geom_errorbar(aes(ymin = pmax(0, mean_n_end - sd_n_end), ymax = mean_n_end + sd_n_end),
-                width = 0.025, linewidth = 0.6) +
-  geom_point(size = 3) +
+                width = 0.012, linewidth = 0.3, position = position_dodge(width = 0.03)) +
+  geom_point(size = 0.8, position = position_dodge(width = 0.03)) +
   scale_color_manual(values = hr_pal, name = "Harvest rate") +
   scale_y_continuous(name = "Mean recruitment, final 20 years",
                      limits = c(0, NA)) +
@@ -858,11 +887,12 @@ ggplot(ratio_df, aes(x = harvest_rate, y = mean_n_end, color = harvest_rate_fact
 #| fig-width: 9
 #| fig-height: 7
 
-ggplot(ratio_df, aes(x = harvest_rate, y = mean_n_end)) +
+ggplot(ratio_df, aes(x = harvest_rate, y = mean_n_end, color = hab_type, fill = hab_type,
+                     group = interaction(hab_type, rep))) +
   geom_hline(yintercept = 0, linetype = "dashed", color = "black") +
-  geom_errorbar(aes(ymin = pmax(0, mean_n_end - sd_n_end), ymax = mean_n_end + sd_n_end, color = hab_type),
-                width = 0.05, linewidth = 0.6, position = position_dodge(width = 0.03)) +
-  geom_point(aes(fill = hab_type), shape = 21, size = 3, position = position_dodge(width = 0.03)) +
+  geom_ribbon(aes(ymin = pmax(0, mean_n_end - sd_n_end), ymax = mean_n_end + sd_n_end),
+              alpha = 0.1, color = NA) +
+  geom_line(linewidth = 0.4) +
   scale_fill_manual(values = hab_cols, name = "Habitat type") +
   scale_color_manual(values = hab_cols, name = "Habitat type") +
   scale_y_continuous(name = "Mean recruitment, final 20 years") +
@@ -874,15 +904,65 @@ ggplot(ratio_df, aes(x = harvest_rate, y = mean_n_end)) +
   facet_wrap(~ prop_cold_fact, nrow = 2)
 ```
 
+Recruitment failure as an extinction-risk proxy: the proportion of experimental years with zero age-0 recruitment (post-crash years are zero-filled), by habitat type, proportion cold, and harvest rate. The proportion is computed within each replicate and then averaged among the 5 replicates. Values near 1 indicate the population collapsed early and stayed at zero.
+```{r}
+#| fig-width: 9
+#| fig-height: 4.5
+
+# Proportion of years with zero recruitment within each replicate, then the mean among replicates
+zero_df <- age0_ts |>
+  group_by(hab_type, prop_cold_fact, harvest_rate, harvest_rate_fact, rep) |>
+  summarise(prop_zero = mean(n_age0 == 0), .groups = "drop") |>
+  group_by(hab_type, prop_cold_fact, harvest_rate, harvest_rate_fact) |>
+  summarise(prop_zero = mean(prop_zero), .groups = "drop")
+
+ggplot(zero_df, aes(x = harvest_rate, y = prop_cold_fact, fill = prop_zero)) +
+  geom_tile() +
+  scale_x_continuous(labels = scales::percent, expand = c(0, 0)) +
+  scale_fill_viridis_c(name = "Proportion of years\nwith zero recruitment",
+                       limits = c(0, 1), option = "magma", direction = -1) +
+  labs(x = "Harvest rate", y = "Proportion cold habitat") +
+  theme_bw() +
+  theme(panel.grid = element_blank(), legend.position = "top") +
+  facet_wrap(~ hab_type)
+```
+
+Severe recruitment decline: the proportion of experimental years with age-0 recruitment below 10% of the unharvested (0% harvest) mean for the same habitat type and proportion cold.
+```{r}
+#| fig-width: 9
+#| fig-height: 4.5
+
+# Baseline is the unharvested mean of the same replicate (seed); the proportion of low years
+# is computed within each replicate, then averaged among replicates
+low_df <- age0_ts |>
+  group_by(hab_type, prop_cold_fact, rep) |>
+  mutate(baseline = mean(n_age0[harvest_rate == 0])) |>
+  group_by(hab_type, prop_cold_fact, harvest_rate, harvest_rate_fact, rep) |>
+  summarise(prop_low = mean(n_age0 < 0.1 * first(baseline)), .groups = "drop") |>
+  group_by(hab_type, prop_cold_fact, harvest_rate, harvest_rate_fact) |>
+  summarise(prop_low = mean(prop_low), .groups = "drop")
+
+ggplot(low_df, aes(x = harvest_rate, y = prop_cold_fact, fill = prop_low)) +
+  geom_tile() +
+  scale_x_continuous(labels = scales::percent, expand = c(0, 0)) +
+  scale_fill_viridis_c(name = "Proportion of years with recruitment\n< 10% of unharvested mean",
+                       limits = c(0, 1), option = "magma", direction = -1) +
+  labs(x = "Harvest rate", y = "Proportion cold habitat") +
+  theme_bw() +
+  theme(panel.grid = element_blank(), legend.position = "top") +
+  facet_wrap(~ hab_type)
+```
+
+
 End/start recruitment ratio, faceted by habitat type and proportion cold:
 ```{r}
 #| fig-width: 7
 #| fig-height: 7
 
-ggplot(ratio_df, aes(x = harvest_rate, y = ratio, color = harvest_rate_fact)) +
+# One point per replicate (dodged)
+ggplot(ratio_df, aes(x = harvest_rate, y = ratio, color = harvest_rate_fact, group = rep)) +
   geom_hline(yintercept = 1, linetype = "dashed", color = "grey40", linewidth = 0.6) +
-  geom_segment(aes(xend = harvest_rate, yend = 1), linewidth = 0.8) +
-  geom_point(size = 3) +
+  geom_point(size = 0.9, position = position_dodge(width = 0.03)) +
   scale_color_manual(values = hr_pal, name = "Harvest rate") +
   scale_y_continuous(name = "End / start recruitment ratio",
                      limits = c(0, NA)) +
@@ -891,6 +971,160 @@ ggplot(ratio_df, aes(x = harvest_rate, y = ratio, color = harvest_rate_fact)) +
   theme(panel.grid.minor = element_blank(),
         axis.text.x = element_text(angle = 45, hjust = 1)) +
   facet_grid(prop_cold_fact ~ hab_type)
+```
+
+
+## Quasi-extinction analysis
+
+A run is quasi-extinct in the first year its Oct. 1 adult abundance falls below 10% of the unharvested mean (mean `n_oct1` across all years of the 0% harvest run(s) for the same habitat type and proportion cold). Years after a population crash are zero-filled. Each habitat type x proportion cold x harvest rate cell has 5 replicate runs (seeds), so `p_qe` is the proportion of replicates that cross the threshold within the horizon (a PVA-style quasi-extinction probability). With 5 replicates it can only take the values 0, 0.2, 0.4, 0.6, 0.8 and 1. The threshold uses the mean of the 5 unharvested replicates for the same habitat type and proportion cold.
+
+```{r}
+#| cache: false
+
+horizon <- base_params$nyears_experiment
+yr0     <- year(exp_start_date)
+qe_frac <- 0.10
+
+adult_ts <- purrr::map_dfr(ibm_list_mech, \(scen) {
+  scen$oct1_adult |>
+    select(yr, n_oct1) |>
+    right_join(tibble(yr = yr0 + 0:(horizon - 1L)), by = "yr") |>
+    replace_na(list(n_oct1 = 0L)) |>
+    mutate(hab_type = scen$ht, prop_cold = scen$pc, harvest_rate = scen$hr, rep = scen$rep)
+}) |>
+  mutate(
+    hab_type = factor(hab_type, levels = c("Cold only", "Cold + Warm", "Cold + Warm (high P)")),
+    prop_cold_fact = factor(pc_labels_mech[match(prop_cold, pc_levels_mech)], levels = pc_labels_mech)
+  )
+
+# One row per run: year of first threshold crossing (NA = never crossed)
+qe_runs <- adult_ts |>
+  group_by(hab_type, prop_cold_fact, prop_cold) |>
+  mutate(threshold = qe_frac * mean(n_oct1[harvest_rate == 0])) |>
+  group_by(hab_type, prop_cold_fact, prop_cold, harvest_rate, rep) |>
+  summarise(
+    t_cross = if (any(n_oct1 < first(threshold))) min(yr[n_oct1 < first(threshold)]) - yr0 + 1L else NA_integer_,
+    .groups = "drop"
+  )
+
+# One row per cell: P(quasi-extinction) and median time to crossing
+# (median shown only if most replicates crossed)
+qe_cells <- qe_runs |>
+  group_by(hab_type, prop_cold_fact, prop_cold, harvest_rate) |>
+  summarise(
+    n_rep       = n(),
+    p_qe        = mean(!is.na(t_cross)),
+    med_t_cross = if (mean(!is.na(t_cross)) > 0.5) median(t_cross, na.rm = TRUE) else NA_real_,
+    .groups = "drop"
+  )
+```
+
+Probability of quasi-extinction within the experimental period:
+```{r}
+#| fig-width: 9
+#| fig-height: 4.5
+
+ggplot(qe_cells, aes(x = harvest_rate, y = prop_cold_fact, fill = p_qe)) +
+  geom_tile() +
+  scale_x_continuous(labels = scales::percent, expand = c(0, 0)) +
+  scale_fill_viridis_c(name = "P(quasi-extinction)", limits = c(0, 1),
+                       option = "magma", direction = -1) +
+  labs(x = "Harvest rate", y = "Proportion cold habitat") +
+  theme_bw() +
+  theme(panel.grid = element_blank(), legend.position = "top") +
+  facet_wrap(~ hab_type)
+```
+
+Median years to quasi-extinction (grey = no crossing within the period):
+```{r}
+#| fig-width: 9
+#| fig-height: 4.5
+
+ggplot(qe_cells, aes(x = harvest_rate, y = prop_cold_fact, fill = med_t_cross)) +
+  geom_tile() +
+  scale_x_continuous(labels = scales::percent, expand = c(0, 0)) +
+  scale_fill_viridis_c(name = "Median years to\nquasi-extinction", limits = c(0, horizon),
+                       option = "mako", na.value = "grey90") +
+  labs(x = "Harvest rate", y = "Proportion cold habitat") +
+  theme_bw() +
+  theme(panel.grid = element_blank(), legend.position = "top") +
+  facet_wrap(~ hab_type)
+```
+
+Critical harvest rate: the lowest harvest rate at which P(quasi-extinction) exceeds 5% or 10%. For each cell, P(quasi-extinction) gets a 95% Wilson binomial interval from the number of replicates that crossed the threshold. Points are the lowest harvest rate where the estimate exceeds the risk level. The bar runs from the lowest rate where the upper confidence limit exceeds the level (plausibly unsafe) to the lowest rate where the lower limit exceeds it (confidently unsafe). With 5 replicates the intervals are still wide, and the 5% and 10% panels are identical, because any single crossing (P = 0.2) exceeds both levels. The figure after that one shows the lowest harvest rate at which each replicate crosses, which gives a sense of the replicate-to-replicate spread directly.
+```{r}
+#| fig-width: 9
+#| fig-height: 4.5
+
+wilson <- function(x, n, conf = 0.95) {
+  z      <- qnorm(1 - (1 - conf) / 2)
+  p      <- x / n
+  centre <- (p + z^2 / (2 * n)) / (1 + z^2 / n)
+  half   <- z * sqrt(p * (1 - p) / n + z^2 / (4 * n^2)) / (1 + z^2 / n)
+  tibble(lwr = pmax(0, centre - half), upr = pmin(1, centre + half))
+}
+
+qe_ci <- qe_runs |>
+  group_by(hab_type, prop_cold_fact, prop_cold, harvest_rate) |>
+  summarise(n = n(), x = sum(!is.na(t_cross)), .groups = "drop") |>
+  mutate(p_qe = x / n, wilson(x, n))
+
+risk_levels <- c(0.05, 0.10)
+
+first_exceed <- \(hr, v, level) if (any(v > level)) min(hr[v > level]) else NA_real_
+
+crit_hr <- purrr::map_dfr(risk_levels, \(lv) {
+  qe_ci |>
+    group_by(hab_type, prop_cold_fact, prop_cold) |>
+    summarise(
+      level  = lv,
+      hr_est = first_exceed(harvest_rate, p_qe, lv),
+      hr_lo  = first_exceed(harvest_rate, upr, lv),
+      hr_hi  = first_exceed(harvest_rate, lwr, lv),
+      .groups = "drop"
+    )
+}) |>
+  mutate(level_lab = factor(level, levels = risk_levels,
+                            labels = paste0("P(QE) > ", scales::percent(risk_levels))))
+
+ggplot(crit_hr, aes(x = prop_cold, y = hr_est, fill = hab_type, color = hab_type)) +
+  # geom_linerange(aes(ymin = hr_lo, ymax = hr_hi), position = position_dodge(width = 0.6)) +
+  geom_smooth(span = 0.8, alpha = 0.2) +
+  geom_point(size = 3, shape = 21, color = "black",
+             position = position_dodge(width = 0.03)) +
+  scale_x_continuous(labels = scales::label_percent(accuracy = 1, suffix = ""), transform = "reverse") +
+  scale_y_continuous(labels = scales::percent) +
+  scale_fill_manual(values = hab_cols, name = "Habitat scenario") +
+  scale_color_manual(values = hab_cols, name = "Habitat scenario") +
+  labs(x = "Proportion cold habitat", y = "Lowest harvest rate exceeding risk level") +
+  theme_bw() +
+  theme(panel.grid = element_blank(), legend.position = "top",
+        axis.text.x = element_text(color = "black")) +
+  facet_wrap(~ level_lab)
+```
+
+Lowest harvest rate at which each replicate crosses the quasi-extinction threshold (one line per replicate; missing where a replicate does not cross at any harvest rate). The first crossing may not be monotonic in harvest rate, so this is the lowest rate at which that replicate was quasi-extinct, not a threshold from a fitted curve.
+```{r}
+#| fig-width: 9
+#| fig-height: 4.5
+
+qe_rep_crit <- qe_runs |>
+  filter(!is.na(t_cross)) |>
+  group_by(hab_type, prop_cold_fact, prop_cold, rep) |>
+  summarise(hr_first = min(harvest_rate), .groups = "drop")
+
+ggplot(qe_rep_crit, aes(x = prop_cold, y = hr_first, color = hab_type,
+                        group = interaction(hab_type, rep))) +
+  geom_smooth(se = FALSE) +
+  # geom_line(linewidth = 0.4, alpha = 0.7) +
+  geom_point(size = 1.2, alpha = 0.7) +
+  scale_x_continuous(labels = scales::label_percent(accuracy = 1, suffix = ""), transform = "reverse") +
+  scale_y_continuous(labels = scales::percent) +
+  scale_color_manual(values = hab_cols, name = "Habitat scenario") +
+  labs(x = "Proportion cold habitat", y = "Lowest harvest rate at which\nthe replicate is quasi-extinct") +
+  theme_bw() +
+  theme(panel.grid = element_blank(), legend.position = "top",
+        axis.text.x = element_text(color = "black"))
 ```
 
 
@@ -925,6 +1159,7 @@ get_annual_harvest <- function(scen) {
                     mean_cond = NA,
                     sd_cond = NA)) %>%
     mutate(hab_type = scen$ht,
+           rep = scen$rep,
            prop_cold = scen$pc,
            prop_cold_fact = factor(
              pc_labels_mech[match(scen$pc, pc_levels_mech)],
@@ -947,6 +1182,7 @@ get_harvest_traits <- function(scen) {
               sd_cond = sd(condition)) %>%
     ungroup() %>%
     mutate(hab_type = scen$ht,
+           rep = scen$rep,
            prop_cold = scen$pc,
            prop_cold_fact = factor(
              pc_labels_mech[match(scen$pc, pc_levels_mech)],
@@ -1018,16 +1254,18 @@ harvest_traits <- purrr::map_dfr(ibm_list_mech, get_harvest_traits) |>
 #   mutate(hab_type = factor(hab_type, levels = c("Cold only", "Cold + Warm")))
 
 
+# Per replicate (seed): mean and SD among years of harvested abundance and biomass;
+# individual traits are pooled over harvested fish within the replicate (see get_harvest_traits)
 harvest_summ <- harvest_ts %>% 
-  group_by(hab_type, prop_cold, prop_cold_fact, harvest_rate, harvest_rate_fact) %>%
+  group_by(hab_type, prop_cold, prop_cold_fact, harvest_rate, harvest_rate_fact, rep) %>%
   summarize(mean_n = mean(n_harvested),
             sd_n = sd(n_harvested),
             mean_bm = mean(bm_harvested), 
-            sd_bm = sd(bm_harvested)) %>%
-  ungroup() %>%
+            sd_bm = sd(bm_harvested),
+            .groups = "drop") %>%
   left_join(harvest_traits,
             by = c("hab_type", "prop_cold", "prop_cold_fact",
-                   "harvest_rate", "harvest_rate_fact"))
+                   "harvest_rate", "harvest_rate_fact", "rep"))
 ```
 
 Show time series of harvested abundance, by habitat configuration and harvest rate
@@ -1036,8 +1274,9 @@ Show time series of harvested abundance, by habitat configuration and harvest ra
 #| fig-width: 7
 #| fig-height: 7
 
+# Thin lines are individual replicates; the smooth pools the replicates of each harvest rate
 ggplot(harvest_ts, aes(x = year, y = n_harvested, color = harvest_rate_fact)) +
-  geom_line(alpha = 0.3) +
+  geom_line(aes(group = interaction(harvest_rate_fact, rep)), linewidth = 0.2, alpha = 0.2) +
   geom_smooth(linewidth = 0.8, se = FALSE) +
   scale_color_manual(values = hr_pal) +
   # coord_cartesian(ylim = c(0, 90)) +
@@ -1047,7 +1286,7 @@ ggplot(harvest_ts, aes(x = year, y = n_harvested, color = harvest_rate_fact)) +
   facet_grid(prop_cold_fact ~ hab_type)
 
 ggplot(harvest_ts, aes(x = year, y = bm_harvested, color = harvest_rate_fact)) +
-  geom_line(alpha = 0.3) +
+  geom_line(aes(group = interaction(harvest_rate_fact, rep)), linewidth = 0.2, alpha = 0.2) +
   geom_smooth(linewidth = 0.8, se = FALSE) +
   scale_color_manual(values = hr_pal) +
   # coord_cartesian(ylim = c(0, 50)) +
@@ -1059,7 +1298,7 @@ ggplot(harvest_ts, aes(x = year, y = bm_harvested, color = harvest_rate_fact)) +
 # (p1 / p2) + plot_layout(guides = "collect")
 ```
 
-Time series of individual-level traits
+Time series of individual-level traits (each point is one replicate-year; the 5 replicates are pooled)
 
 ::: {.panel-tabset}
 
@@ -1071,8 +1310,8 @@ Time series of individual-level traits
 #| fig-height: 8
 
 ggplot(harvest_ts, aes(x = jitter(harvest_rate), y = mean_wt, color = prop_cold_fact)) +
-  geom_errorbar(aes(ymin = mean_wt - sd_wt, ymax = mean_wt + sd_wt), width = 0.025, linewidth = 0.6, alpha = 0.3) +
-  geom_point(size = 2, alpha = 0.3) +
+  geom_errorbar(aes(ymin = mean_wt - sd_wt, ymax = mean_wt + sd_wt), width = 0.025, linewidth = 0.4, alpha = 0.1) +
+  geom_point(size = 1.2, alpha = 0.2) +
   facet_grid(prop_cold_fact ~ hab_type) +
   # scale_color_manual(values = hr_pal, guide = "none") +
   labs(x = "Harvest rate", y = "Mean individual weight of harvested fish") +
@@ -1089,8 +1328,8 @@ ggplot(harvest_ts, aes(x = jitter(harvest_rate), y = mean_wt, color = prop_cold_
 #| fig-height: 8
 
 ggplot(harvest_ts, aes(x = jitter(harvest_rate), y = mean_age, color = prop_cold_fact)) +
-  geom_errorbar(aes(ymin = mean_age - sd_age, ymax = mean_age + sd_age), width = 0.025, linewidth = 0.6, alpha = 0.3) +
-  geom_point(size = 2, alpha = 0.3) +
+  geom_errorbar(aes(ymin = mean_age - sd_age, ymax = mean_age + sd_age), width = 0.025, linewidth = 0.4, alpha = 0.1) +
+  geom_point(size = 1.2, alpha = 0.2) +
   facet_grid(prop_cold_fact ~ hab_type) +
   # scale_color_manual(values = hr_pal, guide = "none") +
   labs(x = "Harvest rate", y = "Mean individual age of harvested fish") +
@@ -1107,8 +1346,8 @@ ggplot(harvest_ts, aes(x = jitter(harvest_rate), y = mean_age, color = prop_cold
 #| fig-height: 8
 
 ggplot(harvest_ts, aes(x = jitter(harvest_rate), y = mean_cond, color = prop_cold_fact)) +
-  geom_errorbar(aes(ymin = mean_cond - sd_cond, ymax = mean_cond + sd_cond), width = 0.025, linewidth = 0.6, alpha = 0.3) +
-  geom_point(size = 2, alpha = 0.3) +
+  geom_errorbar(aes(ymin = mean_cond - sd_cond, ymax = mean_cond + sd_cond), width = 0.025, linewidth = 0.4, alpha = 0.1) +
+  geom_point(size = 1.2, alpha = 0.2) +
   facet_grid(prop_cold_fact ~ hab_type) +
   # scale_color_manual(values = hr_pal, guide = "none") +
   labs(x = "Harvest rate", y = "Mean individual condition of harvested fish") +
@@ -1125,11 +1364,15 @@ ggplot(harvest_ts, aes(x = jitter(harvest_rate), y = mean_cond, color = prop_col
 #| fig-width: 10
 #| fig-height: 10
 
+# One line per replicate (5 per habitat type). Ribbons: +/- 1 SD among years (abundance, biomass)
+# or among harvested individuals (weight, age)
 # mean harvested abundance
-p_abun <- ggplot(harvest_summ, aes(x = harvest_rate, y = mean_n, color = hab_type, group = hab_type)) +
-  geom_errorbar(aes(ymin = mean_n - sd_n, ymax = mean_n + sd_n), width = 0.025, linewidth = 0.6, position = position_dodge(width = 0.03)) +
-  geom_point(size = 3, position = position_dodge(width = 0.03)) +
+p_abun <- ggplot(harvest_summ, aes(x = harvest_rate, y = mean_n, color = hab_type, fill = hab_type,
+                                    group = interaction(hab_type, rep))) +
+  geom_ribbon(aes(ymin = pmax(0, mean_n - sd_n), ymax = mean_n + sd_n), alpha = 0.1, color = NA) +
+  geom_line(linewidth = 0.4) +
   scale_color_manual(values = hab_cols) +
+  scale_fill_manual(values = hab_cols) +
   scale_y_continuous(name = "Mean harvested abundance") +
   coord_cartesian(xlim = c(0,1), ylim = c(0,NA)) +
   labs(x = "Harvest rate") +
@@ -1140,10 +1383,12 @@ p_abun <- ggplot(harvest_summ, aes(x = harvest_rate, y = mean_n, color = hab_typ
   facet_wrap(~prop_cold_fact, nrow = 1)
 
 # mean harvested biomass
-p_biom <- ggplot(harvest_summ, aes(x = harvest_rate, y = mean_bm, color = hab_type, group = hab_type)) +
-  geom_errorbar(aes(ymin = mean_bm - sd_bm, ymax = mean_bm + sd_bm), width = 0.025, linewidth = 0.6, position = position_dodge(width = 0.03)) +
-  geom_point(size = 3, position = position_dodge(width = 0.03)) +
+p_biom <- ggplot(harvest_summ, aes(x = harvest_rate, y = mean_bm, color = hab_type, fill = hab_type,
+                                    group = interaction(hab_type, rep))) +
+  geom_ribbon(aes(ymin = pmax(0, mean_bm - sd_bm), ymax = mean_bm + sd_bm), alpha = 0.1, color = NA) +
+  geom_line(linewidth = 0.4) +
   scale_color_manual(values = hab_cols) +
+  scale_fill_manual(values = hab_cols) +
   scale_y_continuous(name = "Mean harvested biomass (kg)") +
   coord_cartesian(xlim = c(0,1), ylim = c(0,NA)) +
   labs(x = "Harvest rate") +
@@ -1154,10 +1399,12 @@ p_biom <- ggplot(harvest_summ, aes(x = harvest_rate, y = mean_bm, color = hab_ty
   facet_wrap(~prop_cold_fact, nrow = 1)
 
 # mean individual weight
-p_wt <- ggplot(harvest_summ, aes(x = harvest_rate, y = mean_wt, color = hab_type, group = hab_type)) +
-  geom_errorbar(aes(ymin = mean_wt - sd_wt, ymax = mean_wt + sd_wt), width = 0.025, linewidth = 0.6, position = position_dodge(width = 0.03)) +
-  geom_point(size = 3, position = position_dodge(width = 0.03)) +
+p_wt <- ggplot(harvest_summ, aes(x = harvest_rate, y = mean_wt, color = hab_type, fill = hab_type,
+                                    group = interaction(hab_type, rep))) +
+  geom_ribbon(aes(ymin = pmax(0, mean_wt - sd_wt), ymax = mean_wt + sd_wt), alpha = 0.1, color = NA) +
+  geom_line(linewidth = 0.4) +
   scale_color_manual(values = hab_cols) +
+  scale_fill_manual(values = hab_cols) +
   scale_y_continuous(name = "Mean individual weight (g)") +
   coord_cartesian(xlim = c(0,1), ylim = c(0,NA)) +
   labs(x = "Harvest rate") +
@@ -1167,10 +1414,12 @@ p_wt <- ggplot(harvest_summ, aes(x = harvest_rate, y = mean_wt, color = hab_type
   facet_wrap(~prop_cold_fact, nrow = 1)
 
 # mean individual age
-p_age <- ggplot(harvest_summ, aes(x = harvest_rate, y = mean_age, color = hab_type, group = hab_type)) +
-  geom_errorbar(aes(ymin = mean_age - sd_age, ymax = mean_age + sd_age), width = 0.025, linewidth = 0.6, position = position_dodge(width = 0.03)) +
-  geom_point(size = 3, position = position_dodge(width = 0.03)) +
+p_age <- ggplot(harvest_summ, aes(x = harvest_rate, y = mean_age, color = hab_type, fill = hab_type,
+                                    group = interaction(hab_type, rep))) +
+  geom_ribbon(aes(ymin = pmax(0, mean_age - sd_age), ymax = mean_age + sd_age), alpha = 0.1, color = NA) +
+  geom_line(linewidth = 0.4) +
   scale_color_manual(values = hab_cols) +
+  scale_fill_manual(values = hab_cols) +
   scale_y_continuous(name = "Mean individual age (years)") +
   coord_cartesian(xlim = c(0,1), ylim = c(0,NA)) +
   labs(x = "Harvest rate") +
@@ -1219,6 +1468,7 @@ sp_bud_ts <- purrr::map_dfr(ibm_list_mech, \(scen) {
     right_join(sp_all_years, by = "yr") |>
     mutate(across(-yr, \(x) replace_na(x, 0)),
            hab_type          = factor(scen$ht, levels = c("Cold only", "Cold + Warm", "Cold + Warm (high P)")),
+           rep               = scen$rep,
            prop_cold         = round(scen$pc, digits = 2),
            prop_cold_fact    = factor(pc_labels_mech[match(scen$pc, pc_levels_mech)],
                                       levels = pc_labels_mech),
@@ -1234,10 +1484,10 @@ sp_bud_ts |>
   summarise(max_abs_diff_kg = max(abs(SP - SP_parts)),
             max_abs_diff_pct_of_SP = 100 * max(abs(SP - SP_parts) / pmax(abs(SP), 1e-6)))
 
-# Means and interannual SD over the retained years, by scenario and harvest rate
+# Means and interannual SD over the retained years, by scenario, harvest rate and replicate (seed)
 sp_bud_summ <- sp_bud_ts |>
   filter(yr >= sp_first_year) |>
-  group_by(hab_type, prop_cold, prop_cold_fact, harvest_rate, harvest_rate_fact) |>
+  group_by(hab_type, prop_cold, prop_cold_fact, harvest_rate, harvest_rate_fact, rep) |>
   summarise(n_yr = n(),
             across(c(B_t, SP, C, dB, G, L_spawn, R, M),
                    list(mean = mean, sd = sd), .names = "{.col}_{.fn}"),
@@ -1246,17 +1496,17 @@ sp_bud_summ <- sp_bud_ts |>
 
 ### Production curves
 
-Mean surplus production against mean exploitable biomass across harvest rates, one point per harvest rate. Point color shows harvest rate, and point shape and line type show habitat scenario. Error bars are $$\pm 1$$ SD across the retained years of a single simulation run; they describe interannual variability, not replicate (seed) uncertainty. Open rings mark the maximum of mean surplus production (MSY) for each curve.
+Mean surplus production against mean exploitable biomass across harvest rates, one point per harvest rate. Point color shows harvest rate, and point shape and line type show habitat scenario. Each curve is one replicate (seed; 5 per habitat scenario), and each point is that replicate's mean over the retained years. Interannual SD error bars are omitted because 5 replicates x 3 habitat scenarios overlap too much within each panel. Open rings mark the maximum of mean surplus production (MSY) for each replicate's curve.
 
 ```{r}
 #| fig-width: 9
 #| fig-height: 7
 
-# Unfished equilibrium biomass B0: mean exploitable biomass in the zero-harvest baseline runs over
-# the retained years. Equilibrium diagnostics are in the baseline check below.
+# Unfished equilibrium biomass B0: mean exploitable biomass in the zero-harvest baseline run of
+# the same replicate (seed) over the retained years. Equilibrium diagnostics are in the baseline check below.
 sp_b0 <- sp_bud_ts |>
   filter(yr >= sp_first_year, harvest_rate == 0) |>
-  group_by(hab_type, prop_cold, prop_cold_fact) |>
+  group_by(hab_type, prop_cold, prop_cold_fact, rep) |>
   summarise(B0           = mean(B_t),
             B0_cv        = sd(B_t) / mean(B_t),
             n_yr         = n(),
@@ -1270,8 +1520,8 @@ sp_b0 <- sp_bud_ts |>
 crash_thresh <- 0.05
 
 sp_bench <- sp_bud_summ |>
-  left_join(select(sp_b0, hab_type, prop_cold, B0), by = c("hab_type", "prop_cold")) |>
-  group_by(hab_type, prop_cold, prop_cold_fact, B0) |>
+  left_join(select(sp_b0, hab_type, prop_cold, rep, B0), by = c("hab_type", "prop_cold", "rep")) |>
+  group_by(hab_type, prop_cold, prop_cold_fact, rep, B0) |>
   summarise(
     MSY       = max(SP_mean[harvest_rate > 0]),
     E_MSY     = harvest_rate[harvest_rate > 0][which.max(SP_mean[harvest_rate > 0])],
@@ -1285,19 +1535,52 @@ sp_bench <- sp_bud_summ |>
   mutate(MSY_B0   = MSY / B0,
          BMSY_B0  = B_MSY / B0)
 
+# Smoothed reference points (nonzero harvest rates only), penalized splines fit by REML.
+# MSY and B_MSY: argmax of a smooth of SP against mean exploitable biomass, i.e. the peak
+# of the production curve itself. E_MSY: argmax of a smooth of SP against harvest rate.
+gam_refpts <- function(d, k = 6, step = 0.001) {
+  d <- d[d$harvest_rate > 0, ]
+  # Replicates that collapse can have too few distinct biomass values for the smooth
+  if (n_distinct(d$B_t_mean) <= k || n_distinct(d$SP_mean) <= 2) {
+    return(tibble(MSY_gam = NA_real_, B_MSY_gam = NA_real_, E_MSY_gam = NA_real_, gam_edge = NA))
+  }
+
+  fit_b  <- mgcv::gam(SP_mean ~ s(B_t_mean, k = k), data = d, method = "REML")
+  grid_b <- data.frame(B_t_mean = seq(min(d$B_t_mean), max(d$B_t_mean), length.out = 1000))
+  sp_b   <- predict(fit_b, grid_b)
+  ib     <- which.max(sp_b)
+
+  fit_e  <- mgcv::gam(SP_mean ~ s(harvest_rate, k = k), data = d, method = "REML")
+  grid_e <- data.frame(harvest_rate = seq(min(d$harvest_rate), max(d$harvest_rate), by = step))
+  ie     <- which.max(predict(fit_e, grid_e))
+
+  tibble(MSY_gam   = sp_b[[ib]],
+         B_MSY_gam = grid_b$B_t_mean[[ib]],
+         E_MSY_gam = grid_e$harvest_rate[[ie]],
+         # Flag optima at the grid edge, where the smooth has no interior peak
+         gam_edge  = ib %in% c(1, nrow(grid_b)) || ie %in% c(1, nrow(grid_e)))
+}
+
+sp_bench <- sp_bench |>
+  left_join(
+    sp_bud_summ |>
+      group_by(hab_type, prop_cold, rep) |>
+      group_modify(~ gam_refpts(.x)) |>
+      ungroup(),
+    by = c("hab_type", "prop_cold", "rep")
+  ) |>
+  mutate(MSY_B0_gam  = MSY_gam / B0,
+         BMSY_B0_gam = B_MSY_gam / B0)
+
 hab_shapes <- c("Cold only" = 16, "Cold + Warm" = 17, "Cold + Warm (high P)" = 15)
 hab_ltys   <- c("Cold only" = "solid", "Cold + Warm" = "dashed", "Cold + Warm (high P)" = "dotted")
 
 ggplot(sp_bud_summ |> filter(harvest_rate > 0), aes(x = B_t_mean, y = SP_mean)) +
   geom_hline(yintercept = 0, linetype = "dashed", color = "grey40") +
-  geom_path(aes(group = hab_type, linetype = hab_type), color = "grey50", linewidth = 0.5) +
-  geom_linerange(aes(ymin = pmax(0, SP_mean - SP_sd), ymax = SP_mean + SP_sd, color = harvest_rate_fact),
-                 alpha = 0.4, linewidth = 0.4) +
-  geom_linerange(aes(xmin = pmax(0, B_t_mean - B_t_sd), xmax = B_t_mean + B_t_sd, color = harvest_rate_fact),
-                 orientation = "y", alpha = 0.4, linewidth = 0.4) +
-  geom_point(aes(color = harvest_rate_fact, shape = hab_type), size = 2.5) +
+  geom_path(aes(group = interaction(hab_type, rep), linetype = hab_type), color = "grey50", linewidth = 0.3) +
+  geom_point(aes(color = harvest_rate_fact, shape = hab_type), size = 1.3, alpha = 0.8) +
   geom_point(data = sp_bench, aes(x = B_MSY, y = MSY),
-             inherit.aes = FALSE, shape = 1, size = 5, stroke = 0.8, color = "black") +
+             inherit.aes = FALSE, shape = 1, size = 3.5, stroke = 0.6, color = "black") +
   scale_color_manual(values = hr_pal, name = "Harvest rate") +
   scale_shape_manual(values = hab_shapes, name = NULL) +
   scale_linetype_manual(values = hab_ltys, name = NULL) +
@@ -1317,16 +1600,15 @@ Surplus production and catch against harvest rate. Catch exceeds surplus product
 #| fig-height: 6
 
 sp_bud_summ |>
-  select(hab_type, prop_cold_fact, harvest_rate, SP_mean, SP_sd, C_mean, C_sd) |>
+  select(hab_type, prop_cold_fact, harvest_rate, rep, SP_mean, SP_sd, C_mean, C_sd) |>
   pivot_longer(c(SP_mean, SP_sd, C_mean, C_sd),
                names_to = c("quantity", ".value"), names_pattern = "(SP|C)_(mean|sd)") |>
   mutate(quantity = factor(quantity, levels = c("SP", "C"),
                            labels = c("Surplus production", "Catch"))) |>
-  ggplot(aes(x = harvest_rate, y = mean, color = hab_type, linetype = quantity)) +
-  geom_line(linewidth = 0.7) +
-  geom_point(size = 1.8, shape = 16) +
-  geom_linerange(aes(ymin = pmax(0, mean - sd), ymax = mean + sd),
-                 alpha = 0.4, linewidth = 0.4) +
+  # One line per replicate (interannual SD omitted: 5 replicates x 3 habitats x 2 quantities overlap)
+  ggplot(aes(x = harvest_rate, y = mean, color = hab_type, linetype = quantity,
+             group = interaction(hab_type, quantity, rep))) +
+  geom_line(linewidth = 0.4, alpha = 0.8) +
   scale_color_manual(values = hab_cols, name = NULL) +
   scale_linetype_manual(values = c("Surplus production" = "solid", "Catch" = "dashed"), name = NULL) +
   scale_x_continuous(breaks = hr_levels_mech, labels = hr_labels_mech, name = "Harvest rate") +
@@ -1338,30 +1620,97 @@ sp_bud_summ |>
   facet_wrap(~ prop_cold_fact)
 ```
 
+GAM fit diagnostics: smooths of surplus production against mean exploitable biomass (used for $$B_{MSY}$$ and MSY) and against harvest rate (used for $$E_{MSY}$$), over the observed points (nonzero harvest rates). One smooth per replicate (5 per habitat scenario); the SE bands are omitted for clarity. Open rings mark each replicate's smoothed optimum.
+
+```{r}
+#| fig-width: 9
+#| fig-height: 7
+
+sp_gam_dat <- sp_bud_summ |> filter(harvest_rate > 0)
+
+# Smooth of SP on x_var, predicted on a fine grid, matching gam_refpts() (k = 6, REML)
+sp_gam_curve <- function(x_var, n = 200, k = 6) {
+  sp_gam_dat |>
+    group_by(hab_type, prop_cold_fact, rep) |>
+    group_modify(\(d, key) {
+      grid <- data.frame(x = seq(min(d[[x_var]]), max(d[[x_var]]), length.out = n))
+      names(grid) <- x_var
+      # Skip replicates with too few distinct values for the smooth (collapsed runs)
+      if (n_distinct(d[[x_var]]) <= k) return(tibble())
+      fit <- mgcv::gam(reformulate(sprintf("s(%s, k = %d)", x_var, k), "SP_mean"),
+                       data = d, method = "REML")
+      pred <- predict(fit, grid, se.fit = TRUE)
+      cbind(grid, fit = pred$fit, se = pred$se.fit)
+    }) |>
+    ungroup()
+}
+
+gam_diag_plot <- function(curve, x_var, x_lab, opt) {
+  ggplot(curve, aes(x = .data[[x_var]], y = fit, color = hab_type, fill = hab_type,
+                    group = interaction(hab_type, rep))) +
+    geom_line(linewidth = 0.4, alpha = 0.8) +
+    geom_point(data = sp_gam_dat, aes(y = SP_mean), size = 0.8, alpha = 0.6) +
+    geom_point(data = opt, aes(y = MSY_gam), shape = 1, size = 3, stroke = 0.6,
+               color = "black", fill = NA, show.legend = FALSE) +
+    scale_color_manual(values = hab_cols, name = NULL) +
+    scale_fill_manual(values = hab_cols, name = NULL) +
+    labs(x = x_lab, y = "Surplus production (kg/yr)") +
+    theme_bw(base_size = 11) +
+    theme(panel.grid = element_blank(), legend.position = "top") +
+    facet_wrap(~ prop_cold_fact)
+}
+
+# SP ~ B: ring at (B_MSY_gam, MSY_gam)
+gam_diag_plot(sp_gam_curve("B_t_mean"), "B_t_mean", "Mean exploitable biomass at census (kg)",
+              sp_bench |> transmute(hab_type, prop_cold_fact, rep, B_t_mean = B_MSY_gam, MSY_gam)) +
+  facet_wrap(~ prop_cold_fact, scales = "free_x")
+
+# SP ~ E: ring at (E_MSY_gam, SP smooth at E_MSY_gam)
+sp_e_curve <- sp_gam_curve("harvest_rate")
+sp_e_opt <- sp_bench |>
+  filter(!is.na(E_MSY_gam)) |>
+  select(hab_type, prop_cold_fact, rep, harvest_rate = E_MSY_gam) |>
+  left_join(sp_e_curve |> mutate(harvest_rate = round(harvest_rate, 3)),
+            by = c("hab_type", "prop_cold_fact", "rep")) |>
+  group_by(hab_type, prop_cold_fact, rep, harvest_rate.x) |>
+  slice_min(abs(harvest_rate.y - harvest_rate.x), n = 1, with_ties = FALSE) |>
+  ungroup() |>
+  transmute(hab_type, prop_cold_fact, rep, harvest_rate = harvest_rate.x, MSY_gam = fit)
+
+gam_diag_plot(sp_e_curve, "harvest_rate", "Harvest rate", sp_e_opt)
+```
+
 
 ### Empirical reference points
 
-MSY is the maximum mean surplus production across the nonzero harvest rates run, $$E_{MSY}$$ the harvest rate that gives it and $$B_{MSY}$$ the mean biomass there. $$B_0$$ is the unfished equilibrium biomass: mean exploitable biomass in the zero-harvest baseline run of the same scenario over the retained years. Relative metrics divide by it: $$B_{MSY}/B_0$$ is the depletion level at which production peaks, and $$MSY/B_0$$ is the maximum fraction of unfished biomass that can be removed per year at equilibrium. $$E_{crash}$$ is the lowest harvest rate at which mean biomass falls below 5% of $$B_0$$ (`NA` = no collapse by E = 0.9). The 5% threshold is arbitrary, and the harvest-rate grid is coarse (steps of 0.10), so $$E_{MSY}$$, $$E_{crash}$$ and the ratios are only resolved to that grid.
+MSY is the maximum mean surplus production across the nonzero harvest rates run, $$E_{MSY}$$ the harvest rate that gives it and $$B_{MSY}$$ the mean biomass there. $$B_0$$ is the unfished equilibrium biomass: mean exploitable biomass in the zero-harvest baseline run of the same scenario and replicate (seed) over the retained years. Reference points are estimated separately for each of the 5 replicates. Relative metrics divide by it: $$B_{MSY}/B_0$$ is the depletion level at which production peaks, and $$MSY/B_0$$ is the maximum fraction of unfished biomass that can be removed per year at equilibrium. $$E_{crash}$$ is the lowest harvest rate at which mean biomass falls below 5% of $$B_0$$ (`NA` = no collapse by E = 0.9). The 5% threshold is arbitrary, and the harvest-rate grid is coarse (steps of 0.10), so $$E_{MSY}$$, $$E_{crash}$$ and the ratios are only resolved to that grid.
 
-Baseline runs are longer than the harvest runs and their biomass budget covers only the last 50 years, so budget years are shifted to begin at the experiment start year (see `sp_bud_ts`). $$B_0$$ is a single run per scenario, so its interannual CV carries into every ratio. Equilibrium check for the baselines: the trend in $$B_t$$ (% of $$B_0$$ per decade, with the p-value of a linear regression on year) and mean $$\Delta B$$ (% of $$B_0$$ per year) should be near zero.
+Baseline runs are longer than the harvest runs and their biomass budget covers only the last 50 years, so budget years are shifted to begin at the experiment start year (see `sp_bud_ts`). $$B_0$$ is estimated from a single baseline run per replicate, so its interannual CV carries into that replicate's ratios. Equilibrium check for the baselines (mean among the 5 replicates; the table gives the number of replicates with a significant trend): the trend in $$B_t$$ (% of $$B_0$$ per decade, with the p-value of a linear regression on year) and mean $$\Delta B$$ (% of $$B_0$$ per year) should be near zero.
 
 ```{r}
-sp_b0 |>
-  transmute(`Habitat` = hab_type, `Prop. cold` = prop_cold_fact,
-            `B0 (kg)` = round(B0, 1), `CV of B_t` = round(B0_cv, 3), `Years` = n_yr,
-            `Trend (% B0/decade)` = round(trend_pct_decade, 2), `Trend p` = signif(trend_p, 2),
-            `Mean dB (% B0/yr)` = round(dB_pct, 2)) |>
-  knitr::kable()
+rng <- \(x, d = 1) sprintf(paste0("%.", d, "f (%.", d, "f to %.", d, "f)"), mean(x, na.rm = TRUE), min(x, na.rm = TRUE), max(x, na.rm = TRUE))
+
+datatable(sp_b0 |>
+  group_by(Habitat = hab_type, `Prop. cold` = prop_cold_fact) |>
+  summarise(`B0 (kg), mean (range)` = rng(B0),
+            `CV of B_t` = round(mean(B0_cv), 3), `Years` = first(n_yr),
+            `Trend (% B0/decade)` = round(mean(trend_pct_decade), 2),
+            `Reps with trend p < 0.05` = sum(trend_p < 0.05),
+            `Mean dB (% B0/yr)` = round(mean(dB_pct), 2),
+            .groups = "drop"))
 ```
 
 ```{r}
-sp_bench |>
-  transmute(`Habitat` = hab_type, `Prop. cold` = prop_cold_fact,
-            `MSY (kg/yr)` = round(MSY, 1), `E_MSY` = E_MSY,
-            `B_MSY (kg)` = round(B_MSY, 1), `B0 (kg)` = round(B0, 1),
-            `MSY/B0` = round(MSY_B0, 3), `B_MSY/B0` = round(BMSY_B0, 2),
-            `E_crash` = E_crash) |>
-  knitr::kable()
+datatable(sp_bench |>
+  group_by(Habitat = hab_type, `Prop. cold` = prop_cold_fact) |>
+  summarise(`MSY (kg/yr), mean (range)` = rng(MSY),
+            `E_MSY, median (range)` = sprintf("%.2f (%.2f to %.2f)", median(E_MSY), min(E_MSY), max(E_MSY)),
+            `B_MSY (kg), mean (range)` = rng(B_MSY),
+            `B0 (kg)` = round(mean(B0), 1),
+            `MSY/B0` = round(mean(MSY_B0), 3), `B_MSY/B0` = round(mean(BMSY_B0), 2),
+            `E_crash, median` = if (all(is.na(E_crash))) NA_real_ else median(E_crash, na.rm = TRUE),
+            `Reps collapsed` = sum(!is.na(E_crash)),
+            .groups = "drop"))
 ```
 
 ```{r}
@@ -1370,8 +1719,8 @@ sp_bench |>
 
 p1 <- sp_bench |>
   ggplot(aes(x = prop_cold, y = MSY)) +
-  geom_line(aes(color = hab_type), position = position_dodge(width = 0.03)) +
-  geom_point(aes(fill = hab_type), shape = 21, size = 3, position = position_dodge(width = 0.03)) +
+  geom_line(aes(color = hab_type, group = interaction(hab_type, rep)), linewidth = 0.4, alpha = 0.7) +
+  geom_point(aes(fill = hab_type), shape = 21, size = 1.5, alpha = 0.7) +
   scale_color_manual(values = hab_cols, name = NULL) +
   scale_fill_manual(values = hab_cols, name = NULL) +
   coord_cartesian(xlim = c(0,1), ylim = c(0,NA)) +
@@ -1384,8 +1733,8 @@ p1 <- sp_bench |>
 
 p2 <- sp_bench |>
   ggplot(aes(x = prop_cold, y = E_MSY)) +
-  geom_line(aes(color = hab_type), position = position_dodge(width = 0.03)) +
-  geom_point(aes(fill = hab_type), shape = 21, size = 3, position = position_dodge(width = 0.03)) +
+  geom_line(aes(color = hab_type, group = interaction(hab_type, rep)), linewidth = 0.4, alpha = 0.7) +
+  geom_point(aes(fill = hab_type), shape = 21, size = 1.5, alpha = 0.7) +
   scale_color_manual(values = hab_cols, name = NULL) +
   scale_fill_manual(values = hab_cols, name = NULL) +
   coord_cartesian(xlim = c(0,1), ylim = c(0,NA)) +
@@ -1398,8 +1747,8 @@ p2 <- sp_bench |>
 
 p3 <- sp_bench |>
   ggplot(aes(x = prop_cold, y = B_MSY)) +
-  geom_line(aes(color = hab_type), position = position_dodge(width = 0.03)) +
-  geom_point(aes(fill = hab_type), shape = 21, size = 3, position = position_dodge(width = 0.03)) +
+  geom_line(aes(color = hab_type, group = interaction(hab_type, rep)), linewidth = 0.4, alpha = 0.7) +
+  geom_point(aes(fill = hab_type), shape = 21, size = 1.5, alpha = 0.7) +
   scale_color_manual(values = hab_cols, name = NULL) +
   scale_fill_manual(values = hab_cols, name = NULL) +
   coord_cartesian(xlim = c(0,1), ylim = c(0,NA)) +
@@ -1413,6 +1762,39 @@ p3 <- sp_bench |>
 p1 + p3 + p2 + plot_layout(guides = "collect") & theme(legend.position = "top")
 ```
 
+Grid argmax vs. GAM-smoothed estimates of MSY, $$B_{MSY}$$ and $$E_{MSY}$$ across the proportion of cold habitat, one line per replicate. Open circles and dashed lines are the grid argmax; filled triangles and solid lines are the GAM estimates.
+
+```{r}
+#| fig-width: 9
+#| fig-height: 4
+
+sp_bench |>
+  select(hab_type, prop_cold, rep,
+         `MSY (kg/yr)|Grid` = MSY,         `MSY (kg/yr)|GAM` = MSY_gam,
+         `B_MSY (kg)|Grid`  = B_MSY,       `B_MSY (kg)|GAM`  = B_MSY_gam,
+         `E_MSY|Grid`       = E_MSY,       `E_MSY|GAM`       = E_MSY_gam) |>
+  pivot_longer(-c(hab_type, prop_cold, rep), names_to = c("metric", "method"),
+               names_sep = "\\|", values_to = "value") |>
+  mutate(metric = factor(metric, levels = c("MSY (kg/yr)", "B_MSY (kg)", "E_MSY")),
+         method = factor(method, levels = c("Grid", "GAM"))) |>
+  ggplot(aes(x = prop_cold, y = value, color = hab_type, linetype = method, shape = method,
+             group = interaction(hab_type, method, rep))) +
+  geom_line(linewidth = 0.3, alpha = 0.7) +
+  geom_point(size = 1.2, alpha = 0.7) +
+  scale_color_manual(values = hab_cols, name = NULL) +
+  scale_linetype_manual(values = c(Grid = "dashed", GAM = "solid"), name = NULL) +
+  scale_shape_manual(values = c(Grid = 1, GAM = 17), name = NULL) +
+  scale_x_continuous(trans = "reverse") +
+  coord_cartesian(xlim = c(1, 0), ylim = c(0, NA)) +
+  labs(x = "Proportion Cold", y = NULL) +
+  theme_bw(base_size = 11) +
+  theme(panel.grid = element_blank(), axis.text = element_text(color = "black"),
+        axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "top") +
+  facet_wrap(~ metric, scales = "free_y", strip.position = "left") +
+  theme(strip.placement = "outside", strip.background = element_blank())
+```
+
 Reference points relative to unfished biomass: maximum sustainable removal as a fraction of $$B_0$$ ($$MSY/B_0$$, per year) and the relative biomass at which it occurs ($$B_{MSY}/B_0$$).
 
 ```{r}
@@ -1420,9 +1802,9 @@ Reference points relative to unfished biomass: maximum sustainable removal as a 
 #| fig-height: 4
 
 rel_panel <- function(y, ylab) {
-  ggplot(sp_bench, aes(x = prop_cold, y = {{ y }}, color = hab_type)) +
-    geom_line(position = position_dodge(width = 0.03)) +
-    geom_point(size = 3, position = position_dodge(width = 0.03)) +
+  ggplot(sp_bench, aes(x = prop_cold, y = {{ y }}, color = hab_type, group = interaction(hab_type, rep))) +
+    geom_line(linewidth = 0.4, alpha = 0.7) +
+    geom_point(size = 1.5, alpha = 0.7) +
     scale_color_manual(values = hab_cols, name = NULL) +
     coord_cartesian(xlim = c(0, 1), ylim = c(0, NA)) +
     scale_x_continuous(trans = "reverse") +
@@ -1434,6 +1816,97 @@ rel_panel <- function(y, ylab) {
 
 rel_panel(MSY_B0, "MSY / B0 (per yr)") + rel_panel(BMSY_B0, "B_MSY / B0") +
   plot_layout(guides = "collect")
+```
+
+Grid argmax (open circles, dashed) vs. GAM-smoothed estimates (filled triangles, solid) of $$MSY/B_0$$ and $$B_{MSY}/B_0$$.
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+sp_bench |>
+  select(hab_type, prop_cold, rep,
+         `MSY / B0 (per yr)|Grid` = MSY_B0,  `MSY / B0 (per yr)|GAM` = MSY_B0_gam,
+         `B_MSY / B0|Grid`        = BMSY_B0, `B_MSY / B0|GAM`        = BMSY_B0_gam) |>
+  pivot_longer(-c(hab_type, prop_cold, rep), names_to = c("metric", "method"),
+               names_sep = "\\|", values_to = "value") |>
+  mutate(metric = factor(metric, levels = c("MSY / B0 (per yr)", "B_MSY / B0")),
+         method = factor(method, levels = c("Grid", "GAM"))) |>
+  ggplot(aes(x = prop_cold, y = value, color = hab_type, linetype = method, shape = method,
+             group = interaction(hab_type, method, rep))) +
+  geom_line(linewidth = 0.3, alpha = 0.7) +
+  geom_point(size = 1.2, alpha = 0.7) +
+  scale_color_manual(values = hab_cols, name = NULL) +
+  scale_linetype_manual(values = c(Grid = "dashed", GAM = "solid"), name = NULL) +
+  scale_shape_manual(values = c(Grid = 1, GAM = 17), name = NULL) +
+  scale_x_continuous(trans = "reverse") +
+  coord_cartesian(xlim = c(1, 0), ylim = c(0, NA)) +
+  labs(x = "Proportion cold habitat", y = NULL) +
+  theme_bw(base_size = 11) +
+  theme(panel.grid = element_blank(), axis.text = element_text(color = "black"),
+        axis.text.x = element_text(angle = 45, hjust = 1),
+        legend.position = "top",
+        strip.placement = "outside", strip.background = element_blank()) +
+  facet_wrap(~ metric, scales = "free_y", strip.position = "left")
+```
+
+
+#### Manuscript figure
+
+Points are individual replicates; each smooth is fit to the replicates of that habitat scenario pooled.
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+
+p1 <- sp_bench |>
+  ggplot(aes(x = prop_cold, y = MSY_gam)) +
+  # geom_smooth(aes(color = hab_type), se = FALSE) +
+  # geom_point(aes(fill = hab_type), shape = 21, size = 2, alpha = 0.6, position = position_dodge(width = 0.03)) +
+  geom_line(aes(color = hab_type, group = interaction(hab_type, rep)), linewidth = 0.5) +
+  scale_color_manual(values = hab_cols, name = "Habitat scenario") +
+  # scale_fill_manual(values = hab_cols, name = "Habitat scenario") +
+  coord_cartesian(ylim = c(0,NA)) +
+  scale_x_continuous(breaks = c(1, 0.8, 0.6, 0.4, 0.2), labels = scales::label_percent(accuracy = 1, suffix = ""), trans = "reverse") +
+  labs(x = " ",  y = "Max. absolute demographic\nreplacement capacity (MSY)") +
+  theme_bw(base_size = 11) +
+  theme(panel.grid = element_blank(),
+        axis.text = element_text(color = "black"),
+        legend.position = "right")
+
+p2 <- sp_bench |>
+  ggplot(aes(x = prop_cold, y = E_MSY_gam)) +
+  # geom_smooth(aes(color = hab_type), se = FALSE) +
+  # geom_point(aes(fill = hab_type), shape = 21, size = 2, alpha = 0.6, position = position_dodge(width = 0.03)) +
+  geom_line(aes(color = hab_type, group = interaction(hab_type, rep)), linewidth = 0.5) +
+  scale_color_manual(values = hab_cols, name = "Habitat scenario") +
+  # scale_fill_manual(values = hab_cols, name = "Habitat scenario") +
+  coord_cartesian(ylim = c(0,1)) +
+  scale_x_continuous(breaks = c(1, 0.8, 0.6, 0.4, 0.2), labels = scales::label_percent(accuracy = 1, suffix = ""), trans = "reverse") +
+  labs(x = "Cold habitat availability (%)",  y = "Maximum proportional<br>replacement capacity (E<sub>MSY</sub>)") +
+  theme_bw(base_size = 11) +
+  theme(panel.grid = element_blank(), axis.title.y = element_markdown(),
+        axis.text = element_text(color = "black"),
+        legend.position = "right")
+
+p3 <- sp_bench |>
+  ggplot(aes(x = prop_cold, y = 1 - BMSY_B0_gam)) +
+  # geom_smooth(aes(color = hab_type), se = FALSE) +
+  # geom_point(aes(fill = hab_type), shape = 21, size = 2, alpha = 0.6, position = position_dodge(width = 0.03)) +
+  geom_line(aes(color = hab_type, group = interaction(hab_type, rep)), linewidth = 0.5) +
+  scale_color_manual(values = hab_cols, name = "Habitat scenario") +
+  # scale_fill_manual(values = hab_cols, name = "Habitat scenario") +
+  coord_cartesian(ylim = c(0,1)) +
+  scale_x_continuous(breaks = c(1, 0.8, 0.6, 0.4, 0.2), labels = scales::label_percent(accuracy = 1, suffix = ""), trans = "reverse") +
+  labs(x = " ",  y = "Compensatory buffer (1-[B<sub>MSY</sub>/B<sub>0</sub>])") +
+  theme_bw(base_size = 11) +
+  theme(panel.grid = element_blank(), axis.title.y = element_markdown(),
+        axis.text = element_text(color = "black"),
+        legend.position = "right")
+
+jpeg("figures/SurplusProduction_multiseed.jpg", width = 8, height = 3.5, units = "in", res = 1000)
+p1 + p2 + p3 + plot_layout(guides = "collect") & theme(legend.position = "top")
+dev.off()
 ```
 
 
@@ -1458,14 +1931,14 @@ sp_comp_lab <- c(G = "Growth (G)", R = "Recruitment (R)",
                  M = "Natural mortality (M)", L_spawn = "Spawning loss (L)")
 
 sp_bud_summ |>
-  select(hab_type, prop_cold_fact, harvest_rate,
+  select(hab_type, prop_cold_fact, harvest_rate, rep,
          G_mean, R_mean, M_mean, L_spawn_mean) |>
   pivot_longer(ends_with("_mean"), names_to = "component", values_to = "kg") |>
   mutate(component = factor(sub("_mean$", "", component), levels = names(sp_comp_lab),
                             labels = sp_comp_lab)) |>
-  ggplot(aes(x = harvest_rate, y = kg, color = hab_type)) +
-  geom_line(linewidth = 0.7) +
-  geom_point(size = 1.8, shape = 16) +
+  # One line per replicate
+  ggplot(aes(x = harvest_rate, y = kg, color = hab_type, group = interaction(hab_type, rep))) +
+  geom_line(linewidth = 0.3, alpha = 0.7) +
   scale_color_manual(values = hab_cols, name = NULL) +
   scale_x_continuous(breaks = hr_levels_mech, labels = hr_labels_mech, name = "Harvest rate") +
   scale_y_continuous(limits = c(0, NA), name = "Mean annual biomass flow (kg/yr)") +
@@ -1476,7 +1949,7 @@ sp_bud_summ |>
   facet_grid(component ~ prop_cold_fact, scales = "free_y")
 ```
 
-Surplus production by habitat scenario relative to the cold-only scenario at the same harvest rate and cold proportion, split by source ($$\Delta SP = \Delta G + \Delta R - \Delta M - \Delta L$$). This shows whether warm habitat adds production through faster growth of existing fish, more fish growing into the stock, or lower natural mortality.
+Surplus production by habitat scenario relative to the cold-only scenario at the same harvest rate, cold proportion and replicate seed (mean among the 5 replicates), split by source ($$\Delta SP = \Delta G + \Delta R - \Delta M - \Delta L$$). This shows whether warm habitat adds production through faster growth of existing fish, more fish growing into the stock, or lower natural mortality.
 
 ```{r}
 #| fig-width: 9
@@ -1484,12 +1957,15 @@ Surplus production by habitat scenario relative to the cold-only scenario at the
 
 sp_bud_summ |>
   mutate(neg_M = -M_mean, neg_L = -L_spawn_mean) |>
-  select(hab_type, prop_cold_fact, harvest_rate, G = G_mean, R = R_mean, `-M` = neg_M, `-L` = neg_L) |>
+  select(hab_type, prop_cold_fact, harvest_rate, rep, G = G_mean, R = R_mean, `-M` = neg_M, `-L` = neg_L) |>
   pivot_longer(c(G, R, `-M`, `-L`), names_to = "component", values_to = "kg") |>
-  group_by(prop_cold_fact, harvest_rate, component) |>
+  # Paired with the cold-only run that has the same seed (rep), then averaged among replicates
+  group_by(prop_cold_fact, harvest_rate, rep, component) |>
   mutate(delta = kg - kg[hab_type == "Cold only"]) |>
   ungroup() |>
   filter(hab_type != "Cold only") |>
+  group_by(hab_type, prop_cold_fact, harvest_rate, component) |>
+  summarise(delta = mean(delta, na.rm = TRUE), .groups = "drop") |>
   mutate(component = factor(component, levels = c("G", "R", "-M", "-L"),
                             labels = c("Growth", "Recruitment", "Natural mortality (sign flipped)",
                                        "Spawning loss (sign flipped)"))) |>
@@ -1508,7 +1984,7 @@ sp_bud_summ |>
   facet_grid(hab_type ~ prop_cold_fact)
 ```
 
-*Cautions.* Each scenario is a single simulation run, so the spread shown is interannual variability within a run and understates uncertainty between seeds; compare habitat scenarios with several seeds per scenario before drawing firm conclusions. Individual annual $$(B_t, SP_t)$$ pairs are autocorrelated and lag changes in age structure, so conclusions rest on the averages across harvest rates above. The results reflect whichever model version produced the .rds files; rerun after any recalibration.
+*Cautions.* Each scenario was run with 5 replicate seeds. The replicate lines show the uncertainty between seeds, but 5 replicates are still few. Reference points are estimated per replicate and some cold-only replicates collapse at high harvest rates, which affects the grid argmax and the GAM fits there. Individual annual $$(B_t, SP_t)$$ pairs are autocorrelated and lag changes in age structure, so conclusions rest on the averages across harvest rates above. The results reflect whichever model version produced the .rds files; rerun after any recalibration.
 
 
 
@@ -1516,7 +1992,7 @@ sp_bud_summ |>
 
 Two measures of spawner biomass are compared: (1) the exact biomass recorded in the spawn log (sum of unique spawner weights per year), and (2) an estimate from the IBM state on April 15 — the total weight of all surviving fish heavier than 200 g just before the spawning window opens. Recruitment is age-0 abundance and biomass on November 1.
 
-```{r}
+```{r eval=FALSE}
 #| cache: false
 #| fig-width: 10
 #| fig-height: 9.5
@@ -1684,7 +2160,7 @@ p_sr_4 <- sr_panel(
 ```
 
 Inspect relationships between productivity (logged recruits per spawner) and harvest rate and spawning stock biomass.
-```{r}
+```{r eval=FALSE}
 #| cache: false
 #| fig-width: 9
 #| fig-height: 5
@@ -1742,7 +2218,7 @@ Recruitment is expressed as the number of adults that survived to spawning size 
 #### Derive stock-recruitment curves
 
 Derive adult-to-adult stock-recruitment curves over 4 different lag periods (2-5 years), for abundance and biomass separately.
-```{r}
+```{r eval=FALSE}
 #| fig-width: 14
 #| fig-height: 18
 
@@ -1944,7 +2420,7 @@ panels <- purrr::map(sr_by_lag, \(x) {
 
 #### Compare representative SR relationships
 
-```{r}
+```{r eval=FALSE}
 #| fig-width: 9
 #| fig-height: 5
 
@@ -1991,7 +2467,7 @@ make_sp_plot <- function(m) {
 
 
 Ricker parameters (alpha, beta) and maximum surplus production from the 2-year lag fits, as a function of proportion cold habitat:
-```{r}
+```{r eval=FALSE}
 #| fig-width: 8
 #| fig-height: 5
 
@@ -2061,7 +2537,7 @@ p_maxsurp <- ggplot(ricker_params, aes(x = prop_cold, color = hab_type, group = 
 
 Surplus production per year is the signed distance above the 1:1 line: recruited adults minus the parent spawning stock. Positive = net gain; zero = replacement; negative = decline.
 
-```{r}
+```{r eval=FALSE}
 #| fig-width: 12
 #| fig-height: 5
 
@@ -2127,7 +2603,7 @@ p_sp_n + p_sp_b +
 
 
 Inspect relationships between productivity (logged recruits per spawner) and harvest rate and spawning stock biomass.
-```{r}
+```{r eval=FALSE}
 #| fig-width: 7
 #| fig-height: 8
 p1 <- sp_ts %>% filter(lag == "2-yr lag") %>%
@@ -2184,7 +2660,7 @@ Stock is defined as all adults (>200 g) present at the October 1 census in year 
 #### Derive stock-recruitment curves
 
 Derive adult-to-adult stock-recruitment curves over 4 different lag periods (2–5 years), for abundance and biomass separately.
-```{r}
+```{r eval=FALSE}
 #| fig-width: 14
 #| fig-height: 18
 
@@ -2390,7 +2866,7 @@ panels_v2 <- purrr::map(sr_v2, \(x) {
 
 #### Compare representative SR relationships
 
-```{r}
+```{r eval=FALSE}
 #| fig-width: 9
 #| fig-height: 5
 
@@ -2436,7 +2912,7 @@ make_sp_plot_v2 <- function(m) {
 
 
 Ricker parameters (alpha, beta) and maximum surplus production from the 4-year lag fits, as a function of proportion cold habitat:
-```{r}
+```{r eval=FALSE}
 #| fig-width: 8
 #| fig-height: 5
 
@@ -2504,7 +2980,7 @@ p_maxsurp_ta <- ggplot(ricker_params_ta,
 
 Surplus production per year is the signed distance above the 1:1 line: total recruited adults (Oct 1 census + same-year harvest) minus the total adult stock in year Y−lag. Positive = net gain; zero = replacement; negative = decline.
 
-```{r}
+```{r eval=FALSE}
 #| fig-width: 12
 #| fig-height: 5
 
@@ -2565,7 +3041,7 @@ p_sp_n_ta + p_sp_b_ta +
 ```
 
 Inspect relationships between productivity (logged recruits per total adult stock) and harvest rate and stock biomass.
-```{r}
+```{r eval=FALSE}
 #| fig-width: 7
 #| fig-height: 8
 

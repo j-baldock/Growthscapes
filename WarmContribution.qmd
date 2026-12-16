@@ -78,7 +78,7 @@ exp_start_date <- base_params$mindate + years(base_params$nyears_burnin)
 # ── Load combined CSVs (written by ProcessScenarios.R) ────────────────────────
 # Rebuild `ibm_list_mech` (one element per scenario; only `dp` is needed here)
 # from the combined CSVs. Design metadata columns are dropped from `dp`.
-comb_dir  <- "results/combined_full"
+comb_dir  <- "results/combined_multiseed"
 meta_drop <- c("scenario", "habitat", "prop_cold", "harvest_rate",
                "pcmax_cold", "pcmax_warm", "A_cold", "A_warm", "harvestable_size",
                "rep", "sim_seed")
@@ -102,8 +102,9 @@ rm(dp_comb)
 # Extinct runs have no daily_patch rows (not written by ProcessScenarios.R);
 # return a zero-row table with the same columns.
 ibm_list_mech <- ext_df |>
-  purrr::pmap(\(scenario, habitat, prop_cold, pcmax_cold, pcmax_warm, ...) {
+  purrr::pmap(\(scenario, habitat, prop_cold, pcmax_cold, pcmax_warm, rep, ...) {
     list(dp         = dp_list[[scenario]] %||% dplyr::slice(dp_list[[1]], 0),
+         rep        = rep,
          # Rounded so exact comparisons with scen_meta$prop_cold work (e.g. 0.30000000000000004 vs 0.3)
          pc         = round(prop_cold, 2),
          ht         = unname(hab_labels[habitat]),
@@ -184,7 +185,7 @@ compute_patch_growth <- function(dp, scen_key) {
 # ── Annual biomass accrual by patch, all hab types, all scenarios ─────────────
 patch_growth <- purrr::map_dfr(ibm_list_mech, function(scen) {
   compute_patch_growth(scen$dp, pc_to_key(scen$pc)) |>
-    mutate(hab_type = scen$ht)
+    mutate(hab_type = scen$ht, rep = scen$rep)
 }) |>
   left_join(scen_meta, by = "scen_key") |>
   mutate(
@@ -216,7 +217,7 @@ patch_growth_seasonal <- purrr::map_dfr(
   ibm_list_mech,
   function(scen) {
     compute_patch_growth_seasonal(scen$dp, pc_to_key(scen$pc)) |>
-      mutate(hab_type = scen$ht)
+      mutate(hab_type = scen$ht, rep = scen$rep)
   }
 ) |>
   left_join(scen_meta, by = "scen_key") |>
@@ -260,13 +261,14 @@ week_abs <- purrr::map_dfr(
       summarise(mean_ggd = sum(sum_ggd_all) / sum(n_ggd_all),
                 total_g = sum(sum_growth_g), .groups = "drop") |>
       mutate(label    = scen_meta$label[scen_meta$prop_cold == s$pc],
-             hab_type = s$ht)
+             hab_type = s$ht, rep = s$rep)
   }
 ) |>
   mutate(
     label   = factor(label,   levels = scen_meta$label)
   ) |>
-  group_by(hab_type, label, cal_week, patch) |>
+  # Mean among years within each replicate
+  group_by(hab_type, label, rep, cal_week, patch) |>
   summarise(mean_ggd  = mean(mean_ggd, na.rm = TRUE), 
             mean_biom = mean(total_g, na.rm = TRUE), .groups = "drop") |>
   mutate(
@@ -324,31 +326,45 @@ occ_week <- purrr::map_dfr(
       group_by(cal_week) |>
       summarise(mean_prop_warm = mean(prop_warm), .groups = "drop") |>
       mutate(label    = scen_meta$label[scen_meta$prop_cold == s$pc],
-             hab_type = s$ht)
+             hab_type = s$ht, rep = s$rep)
   }
 ) |>
   mutate(label     = factor(label,   levels = scen_meta$label),
          week_date = as.Date(paste0(ref_year, "-01-01")) + (cal_week - 1L) * 7L)
+
+# Replicate-level total weekly change (both patches) and the mean among replicates by patch
+week_tot <- week_abs |>
+  group_by(hab_type, label, rep, week_date) |>
+  summarise(tot = sum(mean_biom), .groups = "drop")
+
+week_bars <- week_abs |>
+  group_by(hab_type, label, patch, patch_label, cal_week, week_date) |>
+  summarise(mean_biom = mean(mean_biom), .groups = "drop")
 
 # ── Stacked biomass + occupancy overlay ───────────────────────────────────────
 # facet_grid(species ~ ptype, scales = "free_y") + sec_axis conflicts because
 # sec_axis uses a single global transformation. One plot per species (combined
 # with patchwork) gives each its own correctly scaled secondary axis.
 make_week_occ_plot <- function(ht) {
-  wd    <- filter(week_abs, hab_type == ht)
+  wd    <- filter(week_bars, hab_type == ht)
+  td    <- filter(week_tot, hab_type == ht)
   od    <- filter(occ_week, hab_type == ht)
   # Cold only runs have no occupancy data (no warm patch): omit line and right axis
   has_occ <- nrow(od) > 0
   fills <- c("Cold patch" = unname(hab_cols["Cold only"]),
              "Warm patch" = unname(hab_cols[if (has_occ) ht else "Cold + Warm"]))
-  g_max <- max(wd$mean_biom, na.rm = TRUE)
+  g_max <- max(wd$mean_biom, td$tot, na.rm = TRUE)
 
   ggplot(wd, aes(x = week_date, y = mean_biom, fill = patch_label)) +
     geom_col(position = "stack", width = 7) +
     geom_hline(yintercept = 0, linewidth = 0.3) +
+    # Total weekly change (both patches) for each replicate
+    geom_line(data = td, aes(x = week_date, y = tot, group = rep),
+              color = "grey30", linewidth = 0.25, alpha = 0.8, inherit.aes = FALSE) +
+    # Proportion of adults in warm patch, one line per replicate
     (if (has_occ) geom_line(data = od,
-              aes(x = week_date, y = mean_prop_warm * g_max),
-              color = "black", linewidth = 0.7, inherit.aes = FALSE)) +
+              aes(x = week_date, y = mean_prop_warm * g_max, group = rep),
+              color = "black", linewidth = 0.3, alpha = 0.7, inherit.aes = FALSE)) +
     scale_fill_manual(values = fills, name = "Patch") +
     scale_x_date(
       breaks = seq(as.Date(paste0(ref_year, "-01-01")),
@@ -392,8 +408,8 @@ y_left + inner + y_right +
   plot_annotation(
     title    = "Weekly biomass change by patch with adult warm-patch occupancy",
     subtitle = paste(
-      "Rows: Cold only (warm patch = 0), Cold + Warm, Cold + Warm (high P)  |  Bars = mean weekly biomass change (stacked cold + warm)",
-      "Line = proportion of adults in warm patch (right axis; not shown for Cold only)", sep = "\n"
+      "Rows: Cold only (warm patch = 0), Cold + Warm, Cold + Warm (high P)  |  Bars = mean among replicates of weekly biomass change (stacked cold + warm)",
+      "Grey lines = total weekly change in each replicate  |  Black lines = proportion of adults in warm patch in each replicate (right axis; not shown for Cold only)", sep = "\n"
     )
   )
 ```
@@ -401,18 +417,29 @@ y_left + inner + y_right +
 
 ### Annual and seasonal
 
-Mean (across experimental years) signed net biomass change (g) in each patch and season. Losses are retained (not clipped to zero), so seasonal and patch-specific gains and losses can be seen directly. *This is simply the seasonal summary of the data presented in the previous plot*
+Mean (across experimental years, then across the 5 replicates) signed net biomass change (g) in each patch and season. Bars show the mean among replicates; points show each replicate's total net production (both patches). Losses are retained (not clipped to zero), so seasonal and patch-specific gains and losses can be seen directly. *This is simply the seasonal summary of the data presented in the previous plot*
 
 ```{r}
 #| fig-width: 9
 #| fig-height: 9
 
-net_annual <- patch_growth |>
-  filter(#hab_type %in% c("Cold + Warm", "Cold + Warm (high P)"), 
-         prop_cold != 1,
+# Mean among years within each replicate
+net_annual_rep <- patch_growth |>
+  filter(prop_cold != 1,
          !year %in% c(2051, 2101)) |>
+  group_by(hab_type, prop_cold, rep, patch) |>
+  summarise(net_g = mean(total_g), .groups = "drop")
+
+# Replicate totals (both patches) shown as points on the bars
+net_annual_tot <- net_annual_rep |>
+  group_by(hab_type, prop_cold, rep) |>
+  summarise(net_g = sum(net_g), .groups = "drop") |>
+  mutate(prop_f = factor(prop_cold, sort(unique(prop_cold), decreasing = TRUE)))
+
+# Bars: mean among replicates
+net_annual <- net_annual_rep |>
   group_by(hab_type, prop_cold, patch) |>
-  summarise(net_g = mean(total_g), .groups = "drop") |>
+  summarise(net_g = mean(net_g), .groups = "drop") |>
   mutate(
     patch  = factor(patch, c("cold", "warm"), c("Cold patch", "Warm patch")),
     prop_f = factor(prop_cold, sort(unique(prop_cold), decreasing = TRUE))
@@ -423,6 +450,9 @@ net_annual <- patch_growth |>
 p_net_annual <- ggplot(net_annual, aes(x = prop_f, y = net_g/1000, fill = patch)) +
   geom_col() +
   geom_hline(yintercept = 0, linewidth = 0.3) +
+  geom_point(data = net_annual_tot, aes(x = prop_f, y = net_g/1000), inherit.aes = FALSE,
+             shape = 16, size = 1.2, alpha = 0.6,
+             position = position_jitter(width = 0.15, height = 0)) +
   scale_fill_manual(values = c("Cold patch" = "#6BAED6", "Warm patch" = "#FC8D59", "Warm patch (high P)" = "#B30000"), name = NULL) +
   scale_x_discrete(labels = scales::label_percent(accuracy = 1, suffix = "")(
     sort(unique(net_annual$prop_cold), decreasing = TRUE))) +
@@ -438,12 +468,20 @@ p_net_annual <- ggplot(net_annual, aes(x = prop_f, y = net_g/1000, fill = patch)
         axis.text   = element_text(color = "black"),
         axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
 
-net_seasonal <- patch_growth_seasonal |>
-  filter(#hab_type %in% c("Cold + Warm", "Cold + Warm (high P)"), 
-         prop_cold != 1,
+net_seasonal_rep <- patch_growth_seasonal |>
+  filter(prop_cold != 1,
          !year %in% c(2051, 2101)) |>
+  group_by(hab_type, prop_cold, rep, season, patch) |>
+  summarise(net_g = mean(total_g), .groups = "drop")
+
+net_seasonal_tot <- net_seasonal_rep |>
+  group_by(hab_type, prop_cold, rep, season) |>
+  summarise(net_g = sum(net_g), .groups = "drop") |>
+  mutate(prop_f = factor(prop_cold, sort(unique(prop_cold), decreasing = TRUE)))
+
+net_seasonal <- net_seasonal_rep |>
   group_by(hab_type, prop_cold, season, patch) |>
-  summarise(net_g = mean(total_g), .groups = "drop") |>
+  summarise(net_g = mean(net_g), .groups = "drop") |>
   mutate(
     patch  = factor(patch, c("cold", "warm"), c("Cold patch", "Warm patch")),
     prop_f = factor(prop_cold, sort(unique(prop_cold), decreasing = TRUE))
@@ -454,6 +492,9 @@ net_seasonal <- patch_growth_seasonal |>
 p_net_seasonal <- ggplot(net_seasonal, aes(x = prop_f, y = net_g/1000, fill = patch)) +
   geom_col() +
   geom_hline(yintercept = 0, linewidth = 0.3) +
+  geom_point(data = net_seasonal_tot, aes(x = prop_f, y = net_g/1000), inherit.aes = FALSE,
+             shape = 16, size = 1.2, alpha = 0.6,
+             position = position_jitter(width = 0.15, height = 0)) +
   scale_fill_manual(values = c("Cold patch" = "#6BAED6", "Warm patch" = "#FC8D59", "Warm patch (high P)" = "#B30000"), name = NULL) +
   scale_x_discrete(labels = scales::label_percent(accuracy = 1, suffix = "")(
     sort(unique(net_seasonal$prop_cold), decreasing = TRUE))) +
@@ -474,7 +515,7 @@ p_net_annual / p_net_seasonal +
   plot_layout(heights = c(0.4, 1), guides = "collect") +
   plot_annotation(
     title    = "Signed net production by patch",
-    subtitle = "Bars stack gains (above zero) and losses (below zero) by patch",
+    subtitle = "Bars stack gains (above zero) and losses (below zero) by patch (mean among replicates)  |  Points = replicate totals",
     tag_levels = "A"
   )
 ```
@@ -488,7 +529,7 @@ The patch-level accounting above attributes growth to the patch where it was acc
 
 $$\text{benefit} = \underbrace{N_{warm}}_{\text{direct}} + \underbrace{(N_{cold} - N_{cold,\,\text{cold only}})}_{\text{indirect}}$$
 
-where $N$ is net growth (g, signed). Years are paired between scenarios. *The Cold only run at 5% cold went extinct and is treated as zero production, so the indirect term at 5% cold is not a true difference.* Importance is expressed as a fraction of annual Cold + Warm net production, so seasonal fractions sum to the annual fraction.
+where $N$ is net growth (g, signed). Years and replicates (seeds) are paired between scenarios: each Cold + Warm run is compared with the Cold only run that has the same seed and calendar year. *The Cold only run at 5% cold went extinct and is treated as zero production, so the indirect term at 5% cold is not a true difference.* Importance is expressed as a fraction of annual Cold + Warm net production, so seasonal fractions sum to the annual fraction.
 
 Here, we can see how the relative importance of warm habitat grows as cold habitat proportion shrinks. Deviations from the 1:1 line indicate conditions under which the relative importance of warm habitat is greater or less than area-proportional expectations.
 ```{r}
@@ -517,41 +558,42 @@ cf_theme <- list(
 # get annual biomass accrual in cold-only scenario runs (add 0s for extinct scenario runs)
 cold_only_annual <- patch_growth |>
   filter(hab_type == "Cold only", patch == "cold", prop_cold < 1) |>
-  select(prop_cold, year, C_co = total_g) |>
-  bind_rows(tibble(prop_cold = 0.05, year = cf_years, C_co = 0))
+  select(prop_cold, rep, year, C_co = total_g)
 
-# annual patch-specific growth by prop_cold, matched to cold-only scenarios
+# annual patch-specific growth by prop_cold, matched to the cold-only run with the same seed (rep) and year
 cf_annual <- patch_growth |>
   filter(hab_type %in% cf_habs) |>
-  select(hab_type, prop_cold, year, patch, total_g) |>
+  select(hab_type, prop_cold, rep, year, patch, total_g) |>
   pivot_wider(names_from = patch, values_from = total_g, values_fill = 0) |>
-  left_join(cold_only_annual, by = c("prop_cold", "year")) |>
+  left_join(cold_only_annual, by = c("prop_cold", "rep", "year")) |>
   mutate(direct   = warm,                        # biomass accrued directly from the warm habitat
          indirect = cold - C_co,                 # change in cold patch biomass due to presence of warm habitat
          benefit  = direct + indirect,           # total benefit of the warm patch is the sum of direct gains in the warm patch plus the change in cold patch function
          I_cf     = benefit / (warm + cold)) |>  # fraction of annual net biomass accrual (production) due to the warm habitat (direct and indirect effects)
   filter(!year %in% c(2051, 2101)) # the start and end calendar years are incomplete given that the simulation begins/ends on May 1. 
 
-cf_annual |>
-  group_by(hab_type, prop_cold) |>
-  summarise(m = mean(I_cf), s = sd(I_cf), .groups = "drop") |>
-  ggplot(aes(x = prop_cold, y = m, color = hab_type, fill = hab_type, group = hab_type)) +
-  # geom_hline(yintercept = c(0,1), linewidth = 0.3, linetype = "dashed") +
+# Mean and SD among years within each replicate
+cf_annual_rep <- cf_annual |>
+  group_by(hab_type, prop_cold, rep) |>
+  summarise(m = mean(I_cf), s = sd(I_cf), .groups = "drop")
+
+# One line per replicate (5 per habitat scenario); ribbon = +/- 1 SD among years
+cf_annual_rep |>
+  ggplot(aes(x = prop_cold, y = m, color = hab_type, fill = hab_type,
+             group = interaction(hab_type, rep))) +
   geom_abline(intercept = 1, slope = 1, linewidth = 0.3, linetype = "dashed", color = "grey50") +
-  geom_errorbar(aes(ymin = m - s, ymax = m + s), width = 0.02,
-                position = position_dodge(width = 0.03)) +
-  geom_line(position = position_dodge(width = 0.03)) +
-  geom_point(size = 3, shape = 21, color = "black",
-             position = position_dodge(width = 0.03)) +
+  geom_ribbon(aes(ymin = m - s, ymax = m + s), alpha = 0.12, color = NA) +
+  geom_line(linewidth = 0.5) +
   scale_color_manual(values = hab_cols, name = "Habitat scenario") +
   scale_fill_manual(values = hab_cols, name = "Habitat scenario") +
-  scale_y_continuous(labels = scales::label_percent(suffix = ""), limits = c(0,1)) +
+  scale_y_continuous(labels = scales::label_percent(suffix = "")) +
+  coord_cartesian(ylim = c(0, 1)) +
   cf_x_scale +
   labs(
     x        = "Proportion cold habitat (%)",
     y        = "Proportion of annual net production\ndue to warm habitat (%)",
     title    = "Relative importance of warm habitat",
-    subtitle = "Error bars = \u00b11 SD across years  |  1:1 line is the area-proportional expectation"
+    subtitle = "One line per replicate; ribbon = \u00b11 SD among years  |  1:1 line is the area-proportional expectation"
   ) +
   cf_theme
 ```
@@ -561,10 +603,15 @@ We can decompose the relative importance of warm habitat into its direct and ind
 #| fig-width: 8
 #| fig-height: 5
 
-cf_decomp <- cf_annual |>
-  group_by(hab_type, prop_cold) |>
+# Mean among years within each replicate, then among replicates
+cf_decomp_rep <- cf_annual |>
+  group_by(hab_type, prop_cold, rep) |>
   summarise(across(c(direct, indirect, benefit), mean), .groups = "drop") |>
   mutate(prop_f = factor(prop_cold, sort(unique(prop_cold), decreasing = TRUE)))
+
+cf_decomp <- cf_decomp_rep |>
+  group_by(hab_type, prop_cold, prop_f) |>
+  summarise(across(c(direct, indirect, benefit), mean), .groups = "drop")
 
 cf_decomp |>
   pivot_longer(c(direct, indirect), names_to = "component", values_to = "g") |>
@@ -576,6 +623,9 @@ cf_decomp |>
   )) |>
   ggplot(aes(x = prop_f, y = g/1000, fill = component)) +
   geom_col() +
+  geom_point(data = cf_decomp_rep, aes(y = benefit/1000, fill = NULL),
+             shape = 16, size = 1.2, alpha = 0.6, show.legend = FALSE,
+             position = position_jitter(width = 0.15, height = 0)) +
   geom_point(data = cf_decomp, aes(y = benefit/1000, fill = NULL),
              shape = 18, size = 3.5, show.legend = FALSE) +
   geom_hline(yintercept = 0, linewidth = 0.3) +
@@ -592,11 +642,102 @@ cf_decomp |>
     x        = "Proportion cold habitat (%)",
     y        = "Mean annual net production (kg)",
     title    = "Warm-habitat benefit decomposed",
-    subtitle = "Diamond = total benefit (direct + indirect effects of warm habitat)"
+    subtitle = "Bars = mean among replicates; diamond = mean total benefit (direct + indirect); small points = individual replicates"
   ) +
   cf_theme +
   theme(legend.position = "bottom", legend.direction = "vertical")
 ```
+
+#### Manuscript figure
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4.5
+
+# Legend key for the "Direct" item: square split diagonally between the two
+# habitat-scenario colors (Cold + Warm, Cold + Warm high P)
+draw_key_direct <- function(data, params, size) {
+  if (!identical(unname(data$fill), unname(hab_cols["Cold + Warm"]))) {
+    return(ggplot2::draw_key_rect(data, params, size))
+  }
+  grid::grobTree(
+    grid::polygonGrob(c(0, 1, 0), c(0, 0, 1),
+                      gp = grid::gpar(fill = hab_cols[["Cold + Warm"]], col = NA)),
+    grid::polygonGrob(c(1, 1, 0), c(0, 1, 1),
+                      gp = grid::gpar(fill = hab_cols[["Cold + Warm (high P)"]], col = NA))
+  )
+}
+
+# One line per replicate; ribbon = +/- 1 SD among years
+p1 <- cf_annual_rep |>
+  ggplot(aes(x = prop_cold, y = m, color = hab_type, fill = hab_type,
+             group = interaction(hab_type, rep))) +
+  geom_abline(intercept = 1, slope = 1, linewidth = 0.3, linetype = "dashed", color = "grey50") +
+  geom_ribbon(aes(ymin = m - s, ymax = m + s), alpha = 0.12, color = NA) +
+  geom_line(linewidth = 0.5) +
+  scale_color_manual(values = hab_cols, name = NULL) +
+  scale_fill_manual(values = hab_cols, name = NULL) +
+  scale_y_continuous(labels = scales::label_percent(suffix = "")) +
+  coord_cartesian(ylim = c(0, 1)) +
+  cf_x_scale +
+  labs(
+    x = "Cold habitat availability (%)",
+    y = "Net annual production due to warm habitat (%)"
+  ) +
+  cf_theme +
+  theme(legend.position = "none")
+
+p2 <- cf_decomp |>
+  pivot_longer(c(direct, indirect), names_to = "component", values_to = "g") |>
+  # Direct bars are colored by habitat scenario; indirect bars share one color
+  mutate(component = case_when(
+    component == "indirect"            ~ "Indirect: change in cold-patch growth vs. Cold only",
+    hab_type == "Cold + Warm"          ~ "Direct: warm patch net growth",
+    hab_type == "Cold + Warm (high P)" ~ "Direct: warm patch net growth (high P)"
+  )) |>
+  ggplot(aes(x = prop_f, y = g/1000, fill = component)) +
+  geom_col(key_glyph = draw_key_direct) +
+  # geom_point(data = cf_decomp_rep, aes(y = benefit/1000, fill = NULL),
+  #            shape = 16, size = 1.2, alpha = 0.6, show.legend = FALSE,
+  #            position = position_jitter(width = 0.15, height = 0)) +
+  geom_point(data = cf_decomp, aes(y = benefit/1000, fill = NULL),
+             shape = 18, size = 3.5, show.legend = FALSE) +
+  geom_hline(yintercept = 0, linewidth = 0.3) +
+  scale_fill_manual(
+    values = c("Direct: warm patch net growth"                          = unname(hab_cols["Cold + Warm"]),
+               "Direct: warm patch net growth (high P)"                 = unname(hab_cols["Cold + Warm (high P)"]),
+               "Indirect: change in cold-patch growth vs. Cold only"     = unname(hab_cols["Cold only"])),
+    # Hide the high-P entry; the split "Direct" key represents both
+    breaks = c("Direct: warm patch net growth",
+               "Indirect: change in cold-patch growth vs. Cold only"),
+    labels = c("Direct: warm patch net growth",
+               "Indirect: change in cold-patch growth vs. Cold only"),
+    name = NULL) +
+  scale_x_discrete(labels = scales::label_percent(accuracy = 1, suffix = "")(
+    sort(unique(cf_decomp$prop_cold), decreasing = TRUE))) +
+  scale_y_continuous(labels = scales::label_comma()) +
+  facet_wrap(~ hab_type, nrow = 2) +
+  labs(
+    x = "Cold habitat availability (%)",
+    y = "Mean net annual production (kg)"
+  ) +
+  cf_theme +
+  # Legend sits inside the upper right of the top (Cold + Warm) panel
+  theme(legend.position = "inside",
+        legend.position.inside = c(0, 0.99),
+        legend.justification.inside = c(0, 1),
+        legend.background = element_blank(),
+        legend.key.size = unit(0.4, "cm"),
+        legend.text = element_text(size = 8))
+
+jpeg("figures/WarmContribution_multiseed.jpg", width = 8, height = 4, units = "in", res = 1000)
+# wrap_elements(full =) stops patchwork aligning panel tops, so p1's panel
+# spans the full height (top of B's strips to bottom of B's lower panel)
+wrap_elements(full = p1) + p2 + plot_layout(widths = c(1.2, 1))
+#plot_annotation(tag_levels = "A")
+dev.off()
+```
+
 
 
 ### Seasonal counterfactual
@@ -613,40 +754,37 @@ patch_growth_seasonal_co <- purrr::map_dfr(
   ibm_list_mech[sapply(ibm_list_mech, \(s) s$ht == "Cold only")],
   function(s) {
     compute_patch_growth_seasonal(s$dp, pc_to_key(s$pc)) |>
-      mutate(hab_type = s$ht)
+      mutate(hab_type = s$ht, rep = s$rep)
   }
 ) |>
   left_join(scen_meta, by = "scen_key")
 
 cold_only_seasonal <- patch_growth_seasonal_co |>
   filter(patch == "cold", prop_cold < 1, !year %in% c(2051, 2101)) |>
-  select(prop_cold, year, season, C_co = total_g) |>
-  bind_rows(expand_grid(prop_cold = 0.05, year = cf_years,
-                        season = factor(cf_seas, cf_seas), C_co = 0))
+  select(prop_cold, rep, year, season, C_co = total_g)
 
 cf_seasonal <- patch_growth_seasonal |>
   filter(hab_type %in% cf_habs, !year %in% c(2051, 2101)) |>
-  select(hab_type, prop_cold, year, season, patch, total_g) |>
+  select(hab_type, prop_cold, rep, year, season, patch, total_g) |>
   pivot_wider(names_from = patch, values_from = total_g, values_fill = 0) |>
-  left_join(cold_only_seasonal, by = c("prop_cold", "year", "season")) |>
+  left_join(cold_only_seasonal, by = c("prop_cold", "rep", "year", "season")) |>
   mutate(direct   = warm,
          indirect = cold - C_co,
          benefit  = direct + indirect) |>
-  group_by(hab_type, prop_cold, year) |>
+  group_by(hab_type, prop_cold, rep, year) |>
   mutate(annual_cw = sum(warm + cold)) |>
   ungroup() |>
   mutate(I_seas = benefit / annual_cw)
 
+# One line per replicate; ribbon = +/- 1 SD among years
 cf_seasonal |>
-  group_by(hab_type, prop_cold, season) |>
+  group_by(hab_type, prop_cold, rep, season) |>
   summarise(m = mean(I_seas), s = sd(I_seas), .groups = "drop") |>
-  ggplot(aes(x = prop_cold, y = m, color = hab_type, fill = hab_type, group = hab_type)) +
+  ggplot(aes(x = prop_cold, y = m, color = hab_type, fill = hab_type,
+             group = interaction(hab_type, rep))) +
   geom_hline(yintercept = 0, linewidth = 0.3, linetype = "dashed") +
-  geom_errorbar(aes(ymin = m - s, ymax = m + s), width = 0.05,
-                position = position_dodge(width = 0.03)) +
-  geom_line(position = position_dodge(width = 0.03)) +
-  geom_point(size = 3, shape = 21, color = "black",
-             position = position_dodge(width = 0.03)) +
+  geom_ribbon(aes(ymin = m - s, ymax = m + s), alpha = 0.12, color = NA) +
+  geom_line(linewidth = 0.5) +
   scale_color_manual(values = hab_cols, name = "Habitat scenario") +
   scale_fill_manual(values = hab_cols, name = "Habitat scenario") +
   scale_y_continuous(labels = scales::label_percent(suffix = "")) +
@@ -656,7 +794,7 @@ cf_seasonal |>
     x        = "Proportion cold habitat (%)",
     y        = "Seasonal benefit as fraction of\nannual net production (%)",
     title    = "Seasonal relative importance of warm habitat",
-    subtitle = "Seasons sum to the annual fraction  |  Error bars = \u00b11 SD across years"
+    subtitle = "Seasons sum to the annual fraction  |  One line per replicate; ribbon = \u00b11 SD among years"
   ) +
   cf_theme
 ```
@@ -666,10 +804,14 @@ The seasonal decomposition plots show why that is, and how the influence of dire
 #| fig-width: 9
 #| fig-height: 6
 
-cf_decomp_seas <- cf_seasonal |>
-  group_by(hab_type, prop_cold, season) |>
+cf_decomp_seas_rep <- cf_seasonal |>
+  group_by(hab_type, prop_cold, rep, season) |>
   summarise(across(c(direct, indirect, benefit), mean), .groups = "drop") |>
   mutate(prop_f = factor(prop_cold, sort(unique(prop_cold), decreasing = TRUE)))
+
+cf_decomp_seas <- cf_decomp_seas_rep |>
+  group_by(hab_type, prop_cold, prop_f, season) |>
+  summarise(across(c(direct, indirect, benefit), mean), .groups = "drop")
 
 cf_decomp_seas |>
   pivot_longer(c(direct, indirect), names_to = "component", values_to = "g") |>
@@ -681,6 +823,9 @@ cf_decomp_seas |>
   )) |>
   ggplot(aes(x = prop_f, y = g/1000, fill = component)) +
   geom_col() +
+  geom_point(data = cf_decomp_seas_rep, aes(y = benefit/1000, fill = NULL),
+             shape = 16, size = 1, alpha = 0.6, show.legend = FALSE,
+             position = position_jitter(width = 0.15, height = 0)) +
   geom_point(data = cf_decomp_seas, aes(y = benefit/1000, fill = NULL),
              shape = 18, size = 3, show.legend = FALSE) +
   geom_hline(yintercept = 0, linewidth = 0.3) +
@@ -697,7 +842,7 @@ cf_decomp_seas |>
     x        = "Proportion cold habitat (%)",
     y        = "Mean seasonal net production (kg)",
     title    = "Seasonal warm-habitat benefit decomposed",
-    subtitle = "Diamond = total seasonal benefit (Cold + Warm \u2212 Cold only)"
+    subtitle = "Bars = mean among replicates; diamond = mean total seasonal benefit (Cold + Warm \u2212 Cold only); small points = replicates"
   ) +
   cf_theme +
   theme(legend.position = "bottom", legend.direction = "vertical")
@@ -712,7 +857,7 @@ cf_decomp_seas |>
 
 Mean (± SD across experimental years) proportion of annual population-level biomass accrued in warm habitat, as a function of cold vs. warm habitat availability. Biomass accrual computed across all strategies as the sum of daily growth (weight × ggd) in each patch.
 
-```{r}
+```{r eval=FALSE}
 #| fig-width: 8
 #| fig-height: 5
 
@@ -774,7 +919,7 @@ ggplot(warm_share_scen, aes(x = prop_cold, y = mean_f_warm, color = hab_type, fi
 
 Mean positive biomass accrual per season, broken down by patch (total, cold, warm), showing absolute growth magnitude across cold habitat availability scenarios.
 
-```{r}
+```{r eval=FALSE}
 #| fig-width: 11
 #| fig-height: 9
 
@@ -836,7 +981,7 @@ ggplot(season_raw, aes(x = prop_cold, y = mean_pos_g, color = hab_type, fill = h
 
 Each season's positive biomass accrual as a proportion of total annual positive growth (both patches combined), broken down by patch. The denominator is always the combined annual total, so the cold and warm patch rows decompose the total row and together sum to 100%.
 
-```{r}
+```{r eval=FALSE}
 #| fig-width: 11
 #| fig-height: 9
 
@@ -911,7 +1056,7 @@ ggplot(season_share_patch, aes(x = prop_cold, y = mean_f_season, color = hab_typ
         axis.text = element_text(color = "black"), axis.text.x = element_text(angle = 45, hjust = 1, vjust = 1))
 ```
 
-```{r}
+```{r eval=FALSE}
 #| fig-width: 9
 #| fig-height: 8
 

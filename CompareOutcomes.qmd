@@ -81,7 +81,7 @@ exp_start_date <- base_params$mindate + years(base_params$nyears_burnin)
 # Rebuild `ibm_list_mech` (one element per scenario, same structure as the
 # load_scen() version above) from the combined CSVs. Design metadata columns are
 # dropped from each table so downstream code sees the original columns.
-comb_dir  <- "results/combined_full"
+comb_dir  <- "results/combined_multiseed"
 meta_drop <- c("scenario", "habitat", "prop_cold", "harvest_rate",
                "pcmax_cold", "pcmax_warm", "A_cold", "A_warm", "harvestable_size",
                "rep", "sim_seed")
@@ -116,13 +116,14 @@ get_scen <- function(tbl_list, scenario) {
 }
 
 ibm_list_mech <- ext_df |>
-  purrr::pmap(\(scenario, habitat, prop_cold, pcmax_cold, pcmax_warm, extinct, ...) {
+  purrr::pmap(\(scenario, habitat, prop_cold, pcmax_cold, pcmax_warm, extinct, rep, ...) {
     list(census      = get_scen(comb$census,      scenario),
          dp          = get_scen(comb$dp,          scenario),
          ibm_summary = get_scen(comb$ibm_summary, scenario),
          spawn_log   = get_scen(comb$spawn_log,   scenario),
          surv_by_dsh = get_scen(comb$surv_by_dsh, scenario),
          extinct     = extinct,
+         rep         = rep,
          # Rounded so exact comparisons/joins with scen_meta$prop_cold work (e.g. 0.30000000000000004 vs 0.3)
          pc          = round(prop_cold, 2),
          ht          = unname(hab_labels[habitat]),
@@ -172,6 +173,7 @@ ibm_is_empty <- function(x) is.null(x) || nrow(x) == 0
 scen_extinct <- purrr::map_dfr(ibm_list_mech, function(scen) {
   tibble(scen_key = pc_to_key(scen$pc),
          hab_type = scen$ht,
+         rep      = scen$rep,
          extinct  = scen$extinct)
 })
 
@@ -202,7 +204,7 @@ compute_patch_growth <- function(dp, scen_key) {
 # ── Oct 1 census: experimental period, all hab types, all scenarios ───────────
 exp_oct1 <- purrr::map_dfr(ibm_list_mech, function(scen) {
   extract_oct1_exp(scen$census, pc_to_key(scen$pc)) |>
-    mutate(hab_type = scen$ht)
+    mutate(hab_type = scen$ht, rep = scen$rep)
 }) |>
   left_join(scen_meta, by = "scen_key") |>
   mutate(
@@ -213,7 +215,7 @@ exp_oct1 <- purrr::map_dfr(ibm_list_mech, function(scen) {
 # ── Annual biomass accrual by patch, all hab types, all scenarios ─────────────
 patch_growth <- purrr::map_dfr(ibm_list_mech, function(scen) {
   compute_patch_growth(scen$dp, pc_to_key(scen$pc)) |>
-    mutate(hab_type = scen$ht)
+    mutate(hab_type = scen$ht, rep = scen$rep)
 }) |>
   left_join(scen_meta, by = "scen_key") |>
   mutate(
@@ -221,18 +223,18 @@ patch_growth <- purrr::map_dfr(ibm_list_mech, function(scen) {
     hab_type = factor(hab_type, levels = c("Cold only", "Cold + Warm", "Cold + Warm (high P)"))
   )
 
-# ── Annual population totals per scenario × hab_type × year ──────────────────
+# ── Annual population totals per scenario × hab_type × rep × year ────────────
 exp_pop_yr <- exp_oct1 |>
-  group_by(hab_type, label, prop_cold, year) |>
+  group_by(hab_type, label, prop_cold, rep, year) |>
   summarise(n = n(), biomass_kg = sum(weight) / 1000, .groups = "drop")
 
-# ── Annual adult (peak weight > 200g) totals per scenario × hab_type × year ──
+# ── Annual adult (peak weight > 200g) totals per scenario × hab_type × rep × year ──
 exp_adult_yr <- exp_oct1 |>
   filter(peak_weight >= 200) |>
-  group_by(hab_type, label, prop_cold, year) |>
+  group_by(hab_type, label, prop_cold, rep, year) |>
   summarise(n = n(), biomass_kg = sum(weight) / 1000, .groups = "drop")
 
-# ── Annual spawner totals per scenario × hab_type × year ─────────────────────
+# ── Annual spawner totals per scenario × hab_type × rep × year ───────────────
 # Each parent may appear multiple times per year (repeat spawning attempts);
 # average weight within (year, parent) before summing to avoid double-counting mass.
 exp_spawn_yr <- purrr::map_dfr(ibm_list_mech, function(scen) {
@@ -246,7 +248,7 @@ exp_spawn_yr <- purrr::map_dfr(ibm_list_mech, function(scen) {
     summarise(n_spawners    = n_distinct(parent_pid),
               biom_spawn_kg = sum(parent_wt) / 1000,
               .groups = "drop") |>
-    mutate(hab_type = scen$ht, scen_key = pc_to_key(scen$pc))
+    mutate(hab_type = scen$ht, scen_key = pc_to_key(scen$pc), rep = scen$rep)
 }) |>
   left_join(scen_meta, by = "scen_key") |>
   mutate(
@@ -260,7 +262,7 @@ exp_spawn_yr <- purrr::map_dfr(ibm_list_mech, function(scen) {
 
 ### Summary of key metrics
 
-Maximum age and size are the annual 95th percentiles of age and weight in the Oct 1 census (experimental period), shown as the mean and SD among years. Age at first reproduction is the mean and SD, among individual parents whose first spawn occurred in the experimental period, of the age at their first `spawn_log` entry (founder fish with no recorded birth are excluded). Spawning participation is the number of spawners in a year divided by the Oct 1 census population size of the previous year, shown as the mean and SD among years. Error bars are $$\\pm$$ 1 SD, truncated at zero. Missing points are scenarios that went extinct (or, for 100% cold, have no warm-habitat run).
+Each metric is computed per year within each replicate (seed); lines are the among-year mean and ribbons are $$\\pm$$ 1 SD among years (truncated at zero), with one line/ribbon per replicate (5 per habitat scenario). Maximum age and size are the annual 99th percentiles of age and weight in the Oct 1 census (experimental period). Age at first reproduction is, for each year, the mean age at first `spawn_log` entry among parents whose first spawn occurred that year (founder fish with no recorded birth are excluded). Spawning participation is the number of spawners in a year divided by the Oct 1 census population size of the previous year. Missing points are scenarios that went extinct (or, for 100% cold, have no warm-habitat run).
 
 ```{r}
 #| fig-width: 10
@@ -284,7 +286,9 @@ first_repro <- purrr::map_dfr(ibm_list_mech, function(scen) {
     filter(date >= exp_start_date) |>
     transmute(parent_pid,
               age_first = (dayofsim - birth_day) / 365,
+              first_day = dayofsim,
               hab_type  = scen$ht,
+              rep       = scen$rep,
               scen_key  = pc_to_key(scen$pc))
 }) |>
   left_join(scen_meta, by = "scen_key") |>
@@ -296,54 +300,40 @@ summ_grid <- expand_grid(hab_type = levels(exp_oct1$hab_type), label = scen_meta
   mutate(hab_type = factor(hab_type, levels = levels(exp_oct1$hab_type)),
          label    = factor(label,    levels = scen_meta$label))
 
-# Mean and SD among years of the annual 95th percentiles
-summ_max <- exp_oct1 |>
-  group_by(hab_type, label, year) |>
-  summarise(max_age = quantile(age, 0.99),
-            max_wt  = quantile(weight, 0.99),
-            .groups = "drop") |>
-  group_by(hab_type, label) |>
-  summarise(max_age_mean = mean(max_age), max_age_sd = sd(max_age),
-            max_wt_mean  = mean(max_wt),  max_wt_sd  = sd(max_wt),
-            .groups = "drop")
+# Annual values within each replicate (seed): one row per scenario x replicate x year
+summ_yr <- bind_rows(
+  # Annual 99th percentiles of age and weight
+  exp_oct1 |>
+    group_by(hab_type, label, rep, year) |>
+    summarise(max_age = quantile(age, 0.99), max_wt = quantile(weight, 0.99), .groups = "drop") |>
+    pivot_longer(c(max_age, max_wt), names_to = "metric"),
+  # Mean age of parents spawning for the first time in each year
+  first_repro |>
+    mutate(year = year(base_params$mindate + (first_day - 1L))) |>
+    group_by(hab_type, label, rep, year) |>
+    summarise(value = mean(age_first), .groups = "drop") |>
+    mutate(metric = "age_first"),
+  # Spawners in year y relative to the Oct 1 census of year y - 1
+  exp_spawn_yr |>
+    inner_join(exp_pop_yr |> transmute(hab_type, label, rep, yr = year + 1L, n_census = n),
+               by = c("hab_type", "label", "rep", "yr")) |>
+    transmute(hab_type, label, rep, year = yr, metric = "participation",
+              value = n_spawners / n_census)
+)
 
-# Mean and SD among individual parents
-summ_repro <- first_repro |>
-  group_by(hab_type, label) |>
-  summarise(age_first_mean = mean(age_first), age_first_sd = sd(age_first),
-            .groups = "drop")
+# Among-year mean and SD within each replicate
+summ_rep <- summ_yr |>
+  group_by(metric, hab_type, label, rep) |>
+  summarise(mean = mean(value), sd = sd(value), .groups = "drop") |>
+  left_join(scen_meta |> select(label, prop_cold), by = "label")
 
-# Spawners in year y relative to the Oct 1 census of year y - 1;
-# mean and SD among years
-summ_part <- exp_spawn_yr |>
-  inner_join(exp_pop_yr |> transmute(hab_type, label, yr = year + 1L, n_census = n),
-             by = c("hab_type", "label", "yr")) |>
-  mutate(participation = n_spawners / n_census) |>
-  group_by(hab_type, label) |>
-  summarise(participation_mean = mean(participation), participation_sd = sd(participation),
-            .groups = "drop")
-
-summ_all <- summ_grid |>
-  left_join(summ_max,   by = c("hab_type", "label")) |>
-  left_join(summ_repro, by = c("hab_type", "label")) |>
-  left_join(summ_part,  by = c("hab_type", "label"))
-
-summ_all <- summ_all |>
-  left_join(scen_meta |> select(label, prop_cold), by = "label") |>
-  mutate(label = factor(label, levels = scen_meta$label))
-
+# One line + SD ribbon per replicate within each habitat scenario
 summ_plot <- function(y_var, y_lab, x_lab = NULL) {
-  y_mean <- paste0(y_var, "_mean")
-  y_sd   <- paste0(y_var, "_sd")
-  ggplot(summ_all, aes(x = prop_cold, y = .data[[y_mean]], color = hab_type)) +
-    geom_errorbar(aes(ymin = pmax(0, .data[[y_mean]] - .data[[y_sd]]),
-                      ymax = .data[[y_mean]] + .data[[y_sd]]),
-                  width = 0.05, linewidth = 0.6,
-                  position = position_dodge(width = 0.03), na.rm = TRUE) +
-    geom_line(aes(group = hab_type), linewidth = 0.8,
-              position = position_dodge(width = 0.03), na.rm = TRUE) +
-    geom_point(aes(fill = hab_type), size = 3, shape = 21, color = "black",
-               position = position_dodge(width = 0.03), na.rm = TRUE) +
+  ggplot(filter(summ_rep, metric == y_var),
+         aes(x = prop_cold, y = mean, color = hab_type, fill = hab_type,
+             group = interaction(hab_type, rep))) +
+    geom_ribbon(aes(ymin = pmax(0, mean - sd), ymax = mean + sd), alpha = 0.12, color = NA) +
+    geom_line(linewidth = 0.5) +
     scale_color_manual(values = hab_cols, name = "Scenario", drop = FALSE) +
     scale_fill_manual(values = hab_cols, name = "Scenario", drop = FALSE) +
     scale_x_continuous(breaks = scen_meta$prop_cold,
@@ -365,71 +355,62 @@ summ_plot <- function(y_var, y_lab, x_lab = NULL) {
 
 ### Abundance and biomass
 
-Mean Oct 1 (census) and annual spawning abundance and biomass during the experimental period, as a function of the proportion of cold habitat and habitat scenario. Spawner counts and biomass are derived from the spawn_log (i.e., we know exactly who spawns). 
+Mean Oct 1 (census) and annual spawning abundance and biomass during the experimental period, as a function of the proportion of cold habitat and habitat scenario. Spawner counts and biomass are derived from the spawn_log (i.e., we know exactly who spawns). Each replicate (seed) is shown as a line (among-year mean) with a ribbon of $$\\pm$$ 1 SD among years (truncated at zero), giving 5 lines and ribbons per habitat scenario.
 
 ```{r}
 #| fig-width: 10
 #| fig-height: 7
 
-# Add zero rows for scenarios that went extinct (absent from the summaries).
-# CV is undefined at zero abundance, so it is left NA.
-add_extinct_zeros <- function(sum_tbl) {
+# Add zero rows for replicates that went extinct (absent from the summaries), so
+# they count as zero abundance rather than being dropped from the replicate mean.
+add_extinct_zeros <- function(rep_tbl) {
   extinct_rows <- scen_extinct |>
     filter(extinct) |>
     mutate(prop_cold = as.numeric(scen_key) / 100) |>
     left_join(scen_meta |> select(prop_cold, label), by = "prop_cold") |>
-    transmute(hab_type = factor(hab_type, levels = levels(sum_tbl$hab_type)),
-              label    = factor(label,    levels = levels(sum_tbl$label)),
-              prop_cold,
+    transmute(hab_type = factor(hab_type, levels = levels(rep_tbl$hab_type)),
+              label    = factor(label,    levels = levels(rep_tbl$label)),
+              prop_cold, rep,
               mean_n = 0, sd_n = 0, mean_b = 0, sd_b = 0)
-  sum_tbl |>
-    bind_rows(anti_join(extinct_rows, sum_tbl, by = c("hab_type", "prop_cold"))) |>
-    arrange(hab_type, desc(prop_cold))
+  rep_tbl |>
+    bind_rows(anti_join(extinct_rows, rep_tbl, by = c("hab_type", "prop_cold", "rep"))) |>
+    arrange(hab_type, desc(prop_cold), rep)
 }
 
-# summarize total population
-pop_sum <- exp_pop_yr |>
-  group_by(hab_type, label, prop_cold) |>
-  summarise(
-    mean_n  = mean(n),
-    sd_n    = sd(n),
-    cv_n    = sd(n) / mean(n),
-    mean_b  = mean(biomass_kg),
-    sd_b    = sd(biomass_kg),
-    cv_b    = sd(biomass_kg) / mean(biomass_kg),
-    .groups = "drop"
-  ) |>
-  add_extinct_zeros()
+# Within each replicate: mean and SD among years of annual abundance and biomass
+rep_summary <- function(yr_tbl, n_var, b_var) {
+  yr_tbl |>
+    group_by(hab_type, label, prop_cold, rep) |>
+    summarise(mean_n = mean(.data[[n_var]]), sd_n = sd(.data[[n_var]]),
+              mean_b = mean(.data[[b_var]]), sd_b = sd(.data[[b_var]]),
+              .groups = "drop") |>
+    add_extinct_zeros()
+}
+
+# Among replicates: mean and SD (and CV) of the replicate means
+across_reps <- function(rep_tbl) {
+  rep_tbl |>
+    group_by(hab_type, label, prop_cold) |>
+    summarise(n_rep  = n(),
+              sd_n   = sd(mean_n),
+              sd_b   = sd(mean_b),
+              mean_n = mean(mean_n),
+              mean_b = mean(mean_b),
+              cv_n   = sd_n / mean_n,
+              cv_b   = sd_b / mean_b,
+              .groups = "drop")
+}
+
+# replicate-level means (one row per scenario x replicate) and their summaries
+pop_rep   <- rep_summary(exp_pop_yr,   "n",         "biomass_kg")
+adult_rep <- rep_summary(exp_adult_yr, "n",         "biomass_kg")
+spawn_rep <- rep_summary(exp_spawn_yr, "n_spawners", "biom_spawn_kg")
+
+pop_sum   <- across_reps(pop_rep)
+adult_sum <- across_reps(adult_rep)
+spawn_sum <- across_reps(spawn_rep)
 
 write_csv(pop_sum, "pop_sum.csv")
-
-# summarize adult population
-adult_sum <- exp_adult_yr |>
-  group_by(hab_type, label, prop_cold) |>
-  summarise(
-    mean_n  = mean(n),
-    sd_n    = sd(n),
-    cv_n    = sd(n) / mean(n),
-    mean_b  = mean(biomass_kg),
-    sd_b    = sd(biomass_kg),
-    cv_b    = sd(biomass_kg) / mean(biomass_kg),
-    .groups = "drop"
-  ) |>
-  add_extinct_zeros()
-
-# summarize spawning population
-spawn_sum <- exp_spawn_yr |>
-  group_by(hab_type, label, prop_cold) |>
-  summarise(
-    mean_n  = mean(n_spawners),
-    sd_n    = sd(n_spawners),
-    cv_n    = sd(n_spawners)    / mean(n_spawners),
-    mean_b  = mean(biom_spawn_kg),
-    sd_b    = sd(biom_spawn_kg),
-    cv_b    = sd(biom_spawn_kg) / mean(biom_spawn_kg),
-    .groups = "drop"
-  ) |>
-  add_extinct_zeros()
 
 # function to create x-axis
 cold_x <- function(xlab = NULL) {
@@ -451,31 +432,30 @@ hab_scales <- list(
 )
 
 # plotting function
-ab_plot <- function(data, y_var, y_err, y_lab, title_str, y_limits) {
-  p <- ggplot(data, aes(x = prop_cold, y = .data[[y_var]], color = hab_type)) +
-    geom_hline(yintercept = 0, linetype = "dotted") +
-    geom_errorbar(aes(ymin = pmax(0, .data[[y_var]] - .data[[y_err]]), ymax = .data[[y_var]] + .data[[y_err]]), width = 0.05, linewidth = 0.6, position = position_dodge(width = 0.03)) +
-    geom_line(aes(linetype = hab_type, group = hab_type), linetype = "solid", linewidth = 0.8, position = position_dodge(width = 0.03)) +
-    geom_point(aes(shape = hab_type, fill = hab_type), size = 3, shape = 21, color = "black", position = position_dodge(width = 0.03)) +
-    scale_color_manual(values = hab_cols, name = "Scenario") +
-    scale_fill_manual(values = hab_cols, name = "Scenario") +
-    # hab_scales +
+ab_plot <- function(rep_data, y_var, y_err, y_lab, title_str, y_limits) {
+  ggplot(rep_data, aes(x = prop_cold, y = .data[[y_var]], color = hab_type, fill = hab_type,
+                       group = interaction(hab_type, rep))) +
+    geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+    geom_ribbon(aes(ymin = pmax(0, .data[[y_var]] - .data[[y_err]]), ymax = .data[[y_var]] + .data[[y_err]]),
+                alpha = 0.12, color = NA) +
+    geom_line(linewidth = 0.75) +
+    scale_color_manual(values = hab_cols, name = "Habitat scenario") +
+    scale_fill_manual(values = hab_cols, name = "Habitat scenario") +
     labs(y = y_lab, title = title_str) +
     theme_bw(base_size = 12) +
-    theme(panel.grid = element_blank(), axis.text = element_text(color = "black")) + 
+    theme(panel.grid = element_blank(), axis.text = element_text(color = "black")) +
     scale_y_continuous(limits = y_limits)
-  p
 }
 
-ylimits <- c(0, max(pop_sum$mean_n + pop_sum$sd_n, adult_sum$mean_n + adult_sum$sd_n, spawn_sum$mean_n + spawn_sum$sd_n))
-p_mean_n    <- ab_plot(pop_sum,   "mean_n", "sd_n", y_lab = "Mean abundance (N)", title_str = "Total",          y_limits = ylimits) + cold_x()
-p_mean_ad_n <- ab_plot(adult_sum, "mean_n", "sd_n", y_lab = NULL,                 title_str = "Adults (>200g)", y_limits = ylimits) + cold_x()
-p_mean_sp_n <- ab_plot(spawn_sum, "mean_n", "sd_n", y_lab = NULL,                 title_str = "Spawners",       y_limits = ylimits) + cold_x()
+ylimits <- c(0, max(pop_rep$mean_n + pop_rep$sd_n, adult_rep$mean_n + adult_rep$sd_n, spawn_rep$mean_n + spawn_rep$sd_n))
+p_mean_n    <- ab_plot(pop_rep,   "mean_n", "sd_n", y_lab = "Mean abundance (N)", title_str = "Total",          y_limits = ylimits) + cold_x()
+p_mean_ad_n <- ab_plot(adult_rep, "mean_n", "sd_n", y_lab = NULL,                 title_str = "Adults (>200g)", y_limits = ylimits) + cold_x()
+p_mean_sp_n <- ab_plot(spawn_rep, "mean_n", "sd_n", y_lab = NULL,                 title_str = "Spawners",       y_limits = ylimits) + cold_x()
 
-ylimits <- c(0, max(pop_sum$mean_b + pop_sum$sd_b, adult_sum$mean_b + adult_sum$sd_b, spawn_sum$mean_b + spawn_sum$sd_b))
-p_mean_b    <- ab_plot(pop_sum,   "mean_b", "sd_b", y_lab = "Mean biomass (kg)",  title_str = NULL, y_limits = ylimits) + cold_x()
-p_mean_ad_b <- ab_plot(adult_sum, "mean_b", "sd_b", y_lab = NULL,                 title_str = NULL, y_limits = ylimits) + cold_x("Proportion cold habitat (%)")
-p_mean_sp_b <- ab_plot(spawn_sum, "mean_b", "sd_b", y_lab = NULL,                 title_str = NULL, y_limits = ylimits) + cold_x()
+ylimits <- c(0, max(pop_rep$mean_b + pop_rep$sd_b, adult_rep$mean_b + adult_rep$sd_b, spawn_rep$mean_b + spawn_rep$sd_b))
+p_mean_b    <- ab_plot(pop_rep,   "mean_b", "sd_b", y_lab = "Mean biomass (kg)",  title_str = NULL, y_limits = ylimits) + cold_x()
+p_mean_ad_b <- ab_plot(adult_rep, "mean_b", "sd_b", y_lab = NULL,                 title_str = NULL, y_limits = ylimits) + cold_x("Proportion cold habitat (%)")
+p_mean_sp_b <- ab_plot(spawn_rep, "mean_b", "sd_b", y_lab = NULL,                 title_str = NULL, y_limits = ylimits) + cold_x()
 
 
 
@@ -497,93 +477,151 @@ p_mean_sp_b <- ab_plot(spawn_sum, "mean_b", "sd_b", y_lab = NULL,               
 ```
 
 
+#### Effect of seed replication
+
+How much do results depend on the seed? Panel A gives the coefficient of variation (CV) among replicate means; panel B shows how far a single replicate (rep 1, the former single-run result) falls from the 5-replicate mean; panel C asks whether the sign of the warm-habitat effect (paired by seed) holds in every replicate.
+
+```{r}
+#| fig-width: 10
+#| fig-height: 7
+
+rep_all <- bind_rows(Total = pop_rep, Adults = adult_rep, Spawners = spawn_rep, .id = "group") |>
+  mutate(group = factor(group, levels = c("Total", "Adults", "Spawners")))
+
+# A: CV among replicates of mean abundance
+cv_df <- bind_rows(Total = pop_sum, Adults = adult_sum, Spawners = spawn_sum, .id = "group") |>
+  mutate(group = factor(group, levels = levels(rep_all$group)))
+
+pA <- ggplot(cv_df, aes(x = prop_cold, y = cv_n, color = hab_type)) +
+  geom_line(position = position_dodge(width = 0.03)) +
+  geom_point(position = position_dodge(width = 0.03)) +
+  facet_wrap(~ group) +
+  scale_color_manual(values = hab_cols, name = "Habitat scenario") +
+  cold_x() +
+  labs(y = "CV of abundance\namong replicates", title = "A. Among-replicate variability") +
+  theme_bw(base_size = 12) +
+  theme(panel.grid = element_blank())
+
+# B: relative deviation of rep 1 from the 5-replicate mean
+dev_df <- rep_all |>
+  group_by(group, hab_type, prop_cold) |>
+  mutate(rel_dev = (mean_n - mean(mean_n)) / mean(mean_n)) |>
+  ungroup() |>
+  filter(rep == 1)
+
+pB <- ggplot(dev_df, aes(x = prop_cold, y = rel_dev, color = hab_type)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_line(position = position_dodge(width = 0.03)) +
+  geom_point(position = position_dodge(width = 0.03)) +
+  facet_wrap(~ group) +
+  scale_color_manual(values = hab_cols, name = "Habitat scenario") +
+  scale_y_continuous(labels = scales::label_percent()) +
+  cold_x("Proportion cold habitat (%)") +
+  labs(y = "Rep 1 vs. 5-rep\nmean (abundance)", title = "B. Single-replicate error") +
+  theme_bw(base_size = 12) +
+  theme(panel.grid = element_blank())
+
+# C: relative benefit of warm habitat in each replicate (paired by seed)
+paired_df <- rep_all |>
+  filter(group == "Total") |>
+  select(hab_type, prop_cold, rep, mean_n) |>
+  pivot_wider(names_from = hab_type, values_from = mean_n) |>
+  pivot_longer(c("Cold + Warm", "Cold + Warm (high P)"), names_to = "hab_type", values_to = "n_warm") |>
+  mutate(rel_benefit = n_warm / `Cold only` - 1)
+
+pC <- ggplot(paired_df, aes(x = prop_cold, y = rel_benefit, color = hab_type)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_point(alpha = 0.6, position = position_dodge(width = 0.03)) +
+  stat_summary(aes(group = hab_type), fun = mean, geom = "line", position = position_dodge(width = 0.03)) +
+  scale_color_manual(values = hab_cols, name = "Habitat scenario") +
+  scale_y_continuous(labels = scales::label_percent()) +
+  cold_x("Proportion cold habitat (%)") +
+  labs(y = "Relative benefit in\ntotal abundance", title = "C. Warm-habitat benefit by replicate") +
+  theme_bw(base_size = 12) +
+  theme(panel.grid = element_blank())
+
+(pA / pB / pC) + plot_layout(guides = "collect")
+```
+
 #### Marginal benefits
 
-View the absolute and relative differences in total and spawning population abundance and biomass between cold+warm/high P and cold-only scenarios.
+View the absolute and relative differences in total, adult and spawning population abundance and biomass between cold+warm/high P and cold-only scenarios. Differences are calculated within each replicate (paired by seed, since the same seed is used across habitat scenarios), and each line is one replicate (5 per habitat scenario). Differences are calculated for each year within a replicate; lines are the among-year mean difference and ribbons are $$\\pm$$ 1 SD among the annual differences.
 ```{r}
 #| fig-width: 10
 #| fig-height: 7
 #| 
+# Annual tables in the same layout (mean_n / mean_b hold annual values here)
+pop_yr   <- exp_pop_yr   |> rename(mean_n = n,          mean_b = biomass_kg)
+adult_yr <- exp_adult_yr |> rename(mean_n = n,          mean_b = biomass_kg)
+spawn_yr <- exp_spawn_yr |> rename(mean_n = n_spawners, mean_b = biom_spawn_kg, year = yr)
+
+# Differences are computed for each replicate AND year (the same seed, and so the same
+# year-specific conditions, is used in every habitat scenario), then summarised among years
+# within a replicate: line = mean of the annual differences, ribbon = +/- 1 SD among years.
+# Because the pairing is by year, the SD includes the covariance between scenarios.
 plot_scenario_diff <- function(data, metric, type = c("absolute", "relative"), y_limits = NULL, title_str = NULL) {
   type <- match.arg(type)
 
   metric_label <- switch(metric, mean_n = "abundance (N)", mean_b = "biomass (kg)")
-  y_label <- if (type == "absolute") {
-    paste("Absolute diff. in", metric_label)
-  } else {
-    paste("Relative diff. in", metric_label)
-  }
+  y_label <- paste(if (type == "absolute") "Absolute" else "Relative", "diff. in", metric_label)
 
   df <- data |>
-    select(hab_type, label, prop_cold, all_of(metric)) |>
+    select(hab_type, label, prop_cold, rep, year, all_of(metric)) |>
     pivot_wider(names_from = hab_type, values_from = all_of(metric)) |>
-    rename(cold_only = "Cold only", cold_warm = "Cold + Warm", high_P = "Cold + Warm (high P)")
+    rename(cold_only = "Cold only", cold_warm = "Cold + Warm", high_P = "Cold + Warm (high P)") |>
+    pivot_longer(c(cold_warm, high_P), names_to = "hab_type", values_to = "warm") |>
+    mutate(hab_type = recode(hab_type, "cold_warm" = "Cold + Warm", "high_P" = "Cold + Warm (high P)"))
 
-  if (type == "absolute") {
-    df <- df |>
-      mutate(ad_coldwarm = cold_warm - cold_only,
-             ad_highp    = high_P   - cold_only) |>
-      pivot_longer(ad_coldwarm:ad_highp, names_to = "hab_type", values_to = "diff") |>
-      mutate(hab_type = recode(hab_type,
-               "ad_coldwarm" = "Cold + Warm", "ad_highp" = "Cold + Warm (high P)"))
+  df <- if (type == "absolute") {
+    df |> mutate(diff = warm - cold_only)
   } else {
-    df <- df |>
-      # Relative difference is undefined where cold-only is 0 (extinct); drop those points
-      filter(cold_only > 0) |>
-      mutate(rd_coldwarm = (cold_warm - cold_only) / cold_only,
-             rd_highp    = (high_P   - cold_only) / cold_only) |>
-      pivot_longer(rd_coldwarm:rd_highp, names_to = "hab_type", values_to = "diff") |>
-      mutate(hab_type = recode(hab_type,
-               "rd_coldwarm" = "Cold + Warm", "rd_highp" = "Cold + Warm (high P)"))
+    # Relative difference is undefined where cold-only is 0; drop those years
+    df |> filter(cold_only > 0) |> mutate(diff = (warm - cold_only) / cold_only)
   }
 
-  p <- ggplot(df, aes(x = prop_cold, y = diff, color = hab_type)) +
+  df <- df |>
+    filter(!is.na(diff)) |>
+    group_by(hab_type, prop_cold, rep) |>
+    summarise(mean_diff = mean(diff), sd_diff = sd(diff), .groups = "drop")
+
+  p <- ggplot(df, aes(x = prop_cold, y = mean_diff, color = hab_type, fill = hab_type,
+                      group = interaction(hab_type, rep))) +
     geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
-    geom_line(aes(group = hab_type), linetype = "solid", linewidth = 0.8, position = position_dodge(width = 0.03)) +
-    # geom_point(size = 3, shape = 16, position = position_dodge(width = 0.03)) +
-    geom_point(aes(shape = hab_type, fill = hab_type), size = 3, shape = 21, color = "black", position = position_dodge(width = 0.03)) +
-    scale_color_manual(values = hab_cols, name = "Scenario") +
-    scale_fill_manual(values = hab_cols, name = "Scenario") +
+    geom_ribbon(aes(ymin = mean_diff - sd_diff, ymax = mean_diff + sd_diff), alpha = 0.12, color = NA) +
+    geom_line(linewidth = 0.75) +
+    scale_color_manual(values = hab_cols, name = "Habitat scenario") +
+    scale_fill_manual(values = hab_cols, name = "Habitat scenario") +
     labs(y = y_label, title = title_str) +
     theme_bw(base_size = 12) +
     theme(panel.grid = element_blank(), axis.text = element_text(color = "black")) +
-    cold_x("Proportion cold habitat")
+    cold_x("Proportion cold habitat") +
+    # coord_cartesian clips rather than dropping data, so ribbons stay intact
+    coord_cartesian(ylim = y_limits)
 
-  if (type == "absolute") {
-    p <- p + scale_y_continuous(
-      limits = y_limits
-    )
-  }
-  
-  if (type == "relative") {
-    p <- p + scale_y_continuous(
-      labels = scales::label_percent(accuracy = 1),
-      limits = y_limits
-    )
-  }
+  if (type == "relative") p <- p + scale_y_continuous(labels = scales::label_percent(accuracy = 1))
 
   p
 }
 
 # Absolute difference: Abundance
-p_ab_n       <- plot_scenario_diff(pop_sum,   "mean_n", type = "absolute", y_limits = c(0,150), title_str = "Total")
-p_ab_n_ad    <- plot_scenario_diff(adult_sum, "mean_n", type = "absolute", y_limits = c(0,150), title_str = "Adults (>200g)")
-p_ab_n_sp    <- plot_scenario_diff(spawn_sum, "mean_n", type = "absolute", y_limits = c(0,150), title_str = "Spawners")
+p_ab_n       <- plot_scenario_diff(pop_yr,   "mean_n", type = "absolute", y_limits = c(0,150), title_str = "Total")
+p_ab_n_ad    <- plot_scenario_diff(adult_yr, "mean_n", type = "absolute", y_limits = c(0,150), title_str = "Adults (>200g)")
+p_ab_n_sp    <- plot_scenario_diff(spawn_yr, "mean_n", type = "absolute", y_limits = c(0,150), title_str = "Spawners")
 
 # Absolute difference: Biomass
-p_ab_b       <- plot_scenario_diff(pop_sum,   "mean_b", type = "absolute", y_limits = c(0,150))
-p_ab_b_ad    <- plot_scenario_diff(adult_sum, "mean_b", type = "absolute", y_limits = c(0,150))
-p_ab_b_sp    <- plot_scenario_diff(spawn_sum, "mean_b", type = "absolute", y_limits = c(0,150))
+p_ab_b       <- plot_scenario_diff(pop_yr,   "mean_b", type = "absolute", y_limits = c(0,150))
+p_ab_b_ad    <- plot_scenario_diff(adult_yr, "mean_b", type = "absolute", y_limits = c(0,150))
+p_ab_b_sp    <- plot_scenario_diff(spawn_yr, "mean_b", type = "absolute", y_limits = c(0,150))
 
 # Relative difference: Abundance
-p_re_n       <- plot_scenario_diff(pop_sum,   "mean_n", "relative", y_limits = c(0,3), title_str = "Total")
-p_re_n_ad    <- plot_scenario_diff(adult_sum, "mean_n", "relative", y_limits = c(0,3), title_str = "Adults (>200g)")
-p_re_n_sp    <- plot_scenario_diff(spawn_sum, "mean_n", "relative", y_limits = c(0,3), title_str = "Spawners")
+p_re_n       <- plot_scenario_diff(pop_yr,   "mean_n", "relative", y_limits = c(0,4), title_str = "Total")
+p_re_n_ad    <- plot_scenario_diff(adult_yr, "mean_n", "relative", y_limits = c(0,4), title_str = "Adults (>200g)")
+p_re_n_sp    <- plot_scenario_diff(spawn_yr, "mean_n", "relative", y_limits = c(0,4), title_str = "Spawners")
 
 # Relative difference: Biomass
-p_re_b       <- plot_scenario_diff(pop_sum,   "mean_b", "relative", y_limits = c(0,11))
-p_re_b_ad    <- plot_scenario_diff(adult_sum, "mean_b", "relative", y_limits = c(0,11))
-p_re_b_sp    <- plot_scenario_diff(spawn_sum, "mean_b", "relative", y_limits = c(0,11))
+p_re_b       <- plot_scenario_diff(pop_yr,   "mean_b", "relative", y_limits = c(0,13))
+p_re_b_ad    <- plot_scenario_diff(adult_yr, "mean_b", "relative", y_limits = c(0,13))
+p_re_b_sp    <- plot_scenario_diff(spawn_yr, "mean_b", "relative", y_limits = c(0,13))
 
 
 ((p_ab_n + theme(axis.title.x = element_blank(), axis.text.x = element_blank())) + 
@@ -610,12 +648,70 @@ p_re_b_sp    <- plot_scenario_diff(spawn_sum, "mean_b", "relative", y_limits = c
                   subtitle = "Relative difference compared to cold-only") 
 ```
 
+#### Manuscript figures: population outcomes and marginal benefits
+
+Figure 1 shows census abundance and biomass for the total and spawning populations; Figure 2 shows the relative difference from cold-only.
+
+```{r include=FALSE, eval=FALSE}
+#| label: fig-pop-outcomes
+#| fig-width: 8
+#| fig-height: 6
+#| fig-cap: "Population outcomes under alternative habitat scenarios as the availability of cold habitat declines. Mean abundance (top row) and biomass (bottom row) of the total population (Oct. 1 census; left) and of spawners (from the spawn log; right). Points are means among years and error bars are SD among years."
+
+yl_n <- c(0, max(pop_rep$mean_n + pop_rep$sd_n, spawn_rep$mean_n + spawn_rep$sd_n))
+yl_b <- c(0, max(pop_rep$mean_b + pop_rep$sd_b, spawn_rep$mean_b + spawn_rep$sd_b))
+
+xs <- scale_x_continuous(breaks = c(1, 0.8, 0.6, 0.4, 0.2),
+                         labels = scales::label_percent(accuracy = 1, suffix = ""),
+                         transform = "reverse")
+
+# Panel-trimming helpers
+no_x <- theme(axis.text.x = element_blank(), axis.title.x = element_blank())
+no_y <- theme(axis.text.y = element_blank(), axis.title.y = element_blank())
+no_t <- theme(axis.title.x = element_blank())
+
+f1_n_tot <- ab_plot(pop_rep,   "mean_n", "sd_n", "Abundance (N)", "Total (Oct. 1 census)",    yl_n) + cold_x() + xs
+f1_n_sp  <- ab_plot(spawn_rep, "mean_n", "sd_n", NULL,                 "Spawners", yl_n) + cold_x() + xs
+f1_b_tot <- ab_plot(pop_rep,   "mean_b", "sd_b", "Biomass (kg)",  NULL,       yl_b) + cold_x() + xs
+f1_b_sp  <- ab_plot(spawn_rep, "mean_b", "sd_b", NULL,                 NULL,       yl_b) + cold_x() + xs
+
+jpeg("figures/AbundanceBiomass_multiseed.jpg", width = 7, height = 5, units = "in", res = 1000)
+(f1_n_tot + no_x) + (f1_n_sp + no_x + no_y) +
+  (f1_b_tot + no_t) + (f1_b_sp + no_t + no_y) +
+  plot_layout(ncol = 2, guides = "collect") +
+  plot_annotation(caption = "Cold habitat availability (%)",
+                  theme = theme(plot.caption = element_text(hjust = 0.36, size = 12))) &
+  theme(legend.position = "right", plot.title = element_text(size = 13, hjust = 0.5))
+dev.off()
+```
+
+```{r include=FALSE, eval=FALSE}
+#| label: fig-pop-relative
+#| fig-width: 8
+#| fig-height: 6
+#| fig-cap: "Marginal benefit of seasonally warm habitat. Relative difference in mean abundance (top row) and biomass (bottom row) between each cold + warm scenario and the cold-only scenario at the same availability of cold habitat, for the total population (left) and spawners (right). There is no comparison at 100% cold habitat, and large values at low cold availability reflect a small cold-only baseline. Note the different y-axis scales between rows."
+
+f2_n_tot <- plot_scenario_diff(pop_yr,   "mean_n", "relative", c(0, 13),  "Total (Oct. 1 census)") + labs(y = "Relative diff. in abundance") + xs
+f2_n_sp  <- plot_scenario_diff(spawn_yr, "mean_n", "relative", c(0, 13),  "Spawners") + xs
+f2_b_tot <- plot_scenario_diff(pop_yr,   "mean_b", "relative", c(0, 13)) + labs(y = "Relative diff. in biomass") + xs
+f2_b_sp  <- plot_scenario_diff(spawn_yr, "mean_b", "relative", c(0, 13)) + xs
+
+jpeg("figures/AbundanceBiomass_relative_multiseed.jpg", width = 7, height = 5, units = "in", res = 1000)
+(f2_n_tot + no_x) + (f2_n_sp + no_x + no_y) +
+  (f2_b_tot + no_t) + (f2_b_sp + no_t + no_y) +
+  plot_layout(ncol = 2, guides = "collect") +
+  plot_annotation(caption = "Cold habitat availability (%)",
+                  theme = theme(plot.caption = element_text(hjust = 0.36  , size = 12))) &
+  theme(legend.position = "right", plot.title = element_text(size = 13, hjust = 0.5))
+dev.off()
+```
+
 
 ### Size structure
 
 #### Variation in weight
 
-Coarse descriptors of the variation or diversity in body sizes among habitat scenarios and cold habitat proportions. The Gini coefficient describes the inequality in a distribution, where 0 means that all fish same size, where 1 indicates maximum inequality (this metric is not sensitive to the mean). 
+Coarse descriptors of the variation or diversity in body sizes among habitat scenarios and cold habitat proportions. The Gini coefficient describes the inequality in a distribution, where 0 means that all fish same size, where 1 indicates maximum inequality (this metric is not sensitive to the mean). Each metric is computed per year within each replicate (seed); lines are the among-year mean and ribbons are $$\\pm$$ 1 SD among years, with one line/ribbon per replicate (5 per habitat scenario).
 
 ```{r}
 #| fig-width: 9
@@ -623,12 +719,12 @@ Coarse descriptors of the variation or diversity in body sizes among habitat sce
 
 # year specific summaries
 varwt_yr <- exp_oct1 %>% 
-  group_by(hab_type, label, prop_cold, year) %>%
+  group_by(hab_type, label, prop_cold, rep, year) %>%
   summarise(mean_weight = mean(weight),
             sd_weight = sd(log(weight)), 
             range_weight = range(weight)[2] - range(weight)[1],
-            cv_weight = sd(weight) / mean(weight)) %>%
-  ungroup()
+            cv_weight = sd(weight) / mean(weight),
+            .groups = "drop")
 
 # varwt_summ <- exp_oct1 %>% 
 #   group_by(hab_type, label, prop_cold) %>%
@@ -638,17 +734,17 @@ varwt_yr <- exp_oct1 %>%
 #             cv_weight = sd(weight) / mean(weight)) %>%
 #   ungroup()
 
-# summarize over years: means of year-specific summary stats. If we just calculate as year-agnostic, the ranges get messup up
+# summarize over years within each replicate: means of year-specific summary stats. If we just calculate as year-agnostic, the ranges get messup up
 varwt_summ <- varwt_yr %>% 
-  group_by(hab_type, label, prop_cold) %>%
+  group_by(hab_type, label, prop_cold, rep) %>%
   summarise(mean_mean_weight = mean(mean_weight),
             sd_mean_weight = sd(mean_weight),
             mean_sd_weight = mean(sd_weight), 
             sd_sd_weight = sd(sd_weight), 
             mean_range_weight = mean(range_weight),
             sd_range_weight = sd(range_weight),
-            cv_weight = mean(cv_weight)) %>%
-  ungroup()
+            cv_weight = mean(cv_weight),
+            .groups = "drop")
 
 
 #### Gini coefficient describes the inequality in a distribtion: 0 = all fish same size, 1 = maximum inequality (not sensitive to mean) 
@@ -660,25 +756,18 @@ gini <- function(x) {
 }
 
 gini_yr <- exp_oct1 |>
-  group_by(hab_type, label, prop_cold, year) |>
+  group_by(hab_type, label, prop_cold, rep, year) |>
   summarise(gini = gini(weight), .groups = "drop")
 
 gini_summ <- gini_yr |>
-  group_by(hab_type, label, prop_cold) |>
-  summarise(gini = mean(gini), .groups = "drop")
+  group_by(hab_type, label, prop_cold, rep) |>
+  summarise(mean_gini = mean(gini), sd_gini = sd(gini), .groups = "drop")
 
-p_gini <- ggplot() +
-  geom_point(data = gini_yr,
-             aes(x = prop_cold, y = gini, color = hab_type),
-             shape = 16, alpha = 0.5,
-             position = position_jitterdodge(jitter.width = 0.05, dodge.width = 0.07)) +
-  geom_line(data = gini_summ,
-            aes(x = prop_cold, y = gini, color = hab_type, group = hab_type),
-            linewidth = 0.85, position = position_dodge(width = 0.07)) +
-  geom_point(data = gini_summ,
-             aes(x = prop_cold, y = gini, fill = hab_type),
-             shape = 21, size = 3, color = "black",
-             position = position_dodge(width = 0.07)) +
+p_gini <- ggplot(gini_summ, aes(x = prop_cold, y = mean_gini, color = hab_type, fill = hab_type,
+                                group = interaction(hab_type, rep))) +
+  geom_ribbon(aes(ymin = pmax(0, mean_gini - sd_gini), ymax = mean_gini + sd_gini),
+              alpha = 0.12, color = NA) +
+  geom_line(linewidth = 0.5) +
   scale_color_manual(values = hab_cols, name = "Scenario") +
   scale_fill_manual( values = hab_cols, name = "Scenario") +
   cold_x("Proportion cold habitat") +
@@ -712,27 +801,22 @@ hab_scales <- list(
 
 # plotting function
 sizevar_plot <- function(y_var, y_err, y_lab, title_str) {
-  p <- ggplot() + 
-  # geom_point(data = varwt_yr, aes(x = prop_cold, y = .data[[y_var]], color = hab_type),
-  #            shape = 16, alpha = 0.5, position = position_jitterdodge(jitter.width = 0.05, dodge.width = 0.07)) + 
-  geom_line(data = varwt_summ, aes(x = prop_cold, y = .data[[y_var]], color = hab_type, group = hab_type),
-            linewidth = 0.85, position = position_dodge(width = 0.07)) +
-  geom_errorbar(data = varwt_summ, 
-                aes(x = prop_cold, y = .data[[y_var]], ymin = pmax(0, .data[[y_var]] - .data[[y_err]]), ymax = .data[[y_var]] + .data[[y_err]], color = hab_type), 
-                width = 0.05, linewidth = 0.6, position = position_dodge(width = 0.07)) +
-  geom_point(data = varwt_summ, aes(x = prop_cold, y = .data[[y_var]], fill = hab_type),
-             shape = 21, size = 3, color = "black", position = position_dodge(width = 0.07)) +
-  scale_color_manual(values  = hab_cols, name = "Scenario") +
-  scale_fill_manual(values  = hab_cols, name = "Scenario") +
-  labs(y = y_lab, title = title_str) +
-  theme_bw(base_size = 12) +
-  theme(panel.grid = element_blank(), axis.text = element_text(color = "black"))
-  p
+  # One line + ribbon per replicate: among-year mean and +/- 1 SD among years
+  ggplot(varwt_summ, aes(x = prop_cold, y = .data[[y_var]], color = hab_type, fill = hab_type,
+                         group = interaction(hab_type, rep))) +
+    geom_ribbon(aes(ymin = pmax(0, .data[[y_var]] - .data[[y_err]]), ymax = .data[[y_var]] + .data[[y_err]]),
+                alpha = 0.12, color = NA) +
+    geom_line(linewidth = 0.75) +
+    scale_color_manual(values  = hab_cols, name = "Scenario") +
+    scale_fill_manual(values  = hab_cols, name = "Scenario") +
+    labs(y = y_lab, title = title_str) +
+    theme_bw(base_size = 12) +
+    theme(panel.grid = element_blank(), axis.text = element_text(color = "black"))
 }
 
 # generate plots
 p1 <- sizevar_plot(y_var = "mean_mean_weight", y_err = "sd_mean_weight", y_lab = "Mean weight (g)",  title_str = "(a)") + cold_x()
-p2 <- sizevar_plot(y_var = "mean_sd_weight", y_err = "sd_sd_weight", y_lab = "Standard deviation of log(weights)",  title_str = "(b)") + cold_x("Proportion cold habitat")
+p2 <- sizevar_plot(y_var = "mean_sd_weight", y_err = "sd_sd_weight", y_lab = "Standard deviation of log(weights)",  title_str = "(b)") + cold_x("Cold habitat availability (%)")
 p3 <- sizevar_plot(y_var = "mean_range_weight", y_err = "sd_range_weight", y_lab = "Range of weights (g)",  title_str = "(c)") + cold_x()
 # p4 <- sizevar_plot(y_var = "cv_weight", y_lab = "CV of weights",  title_str = "(d)") + cold_x("Proportion cold habitat")
 
@@ -747,7 +831,7 @@ Together, these panels show that warm habitat availability increases both mean b
 
 #### Size spectra
 
-Body-size frequency distributions across habitat scenarios and cold proportions, based on all Oct 1 individual records from the experimental period. Larger fish should be more frequent in cold+warm and high-P scenarios if warm habitat provides a survival benefit that allows individuals to accumulate growth over more years.
+Body-size frequency distributions across habitat scenarios and cold proportions, based on all Oct 1 individual records from the experimental period, with one curve per replicate (seed; 5 per habitat scenario). Larger fish should be more frequent in cold+warm and high-P scenarios if warm habitat provides a survival benefit that allows individuals to accumulate growth over more years.
 
 ```{r}
 #| fig-width: 7
@@ -755,8 +839,9 @@ Body-size frequency distributions across habitat scenarios and cold proportions,
 #| label: fig-size-spectra-density
 
 # Kernel density on log10(weight) axis — one curve per hab_type per prop_cold panel
-ggplot(exp_oct1, aes(x = weight, color = hab_type, fill = hab_type)) +
-  geom_density(alpha = 0.18, linewidth = 0.85) +
+# One curve per replicate (all experimental years pooled within a replicate)
+ggplot(exp_oct1, aes(x = weight, color = hab_type, fill = hab_type, group = interaction(hab_type, rep))) +
+  geom_density(alpha = 0.04, linewidth = 0.5) +
   # scale_x_log10(
   #   breaks = c(10, 50, 200, 500, 1000, 2000),
   #   labels = scales::label_number()
@@ -774,7 +859,7 @@ ggplot(exp_oct1, aes(x = weight, color = hab_type, fill = hab_type)) +
     axis.text.x      = element_text(angle = 45, hjust = 1))
 ```
 
-Survival function (complementary CDF): P(weight ≥ x) on log-log axes, summarized across years. Quantiles are computed per year at a fixed exceedance probability grid, then averaged across years; the ribbon spans ±1 SD. If cold+warm or high-P scenarios support more large fish, their lines will lie above cold-only at large x. Note that the 5% cold panel has small per-year sample sizes (10–48 fish/year), so its ribbons are wider.
+Survival function (complementary CDF): P(weight ≥ x) on log-log axes, summarized across years. Quantiles are computed per year at a fixed exceedance probability grid, then averaged across years within each replicate; the ribbon spans ±1 SD among years. Each habitat scenario has one line and ribbon per replicate (5 total). If cold+warm or high-P scenarios support more large fish, their lines will lie above cold-only at large x. Note that the 5% cold panel has small per-year sample sizes (10–48 fish/year), so its ribbons are wider.
 
 ```{r}
 #| fig-width: 7
@@ -786,15 +871,15 @@ p_grid <- seq(0.001, 0.999, length.out = 200)
 
 # Per-year quantile of weight at each exceedance probability
 surv_yr <- exp_oct1 |>
-  group_by(hab_type, label, year) |>
+  group_by(hab_type, label, rep, year) |>
   reframe(
     p_exceed = rev(p_grid),
     q        = quantile(weight, probs = 1 - rev(p_grid))
   )
 
-# Mean and SD of quantiles across years at each exceedance probability
+# Mean and SD of quantiles across years at each exceedance probability, within each replicate
 surv_summ <- surv_yr |>
-  group_by(hab_type, label, p_exceed) |>
+  group_by(hab_type, label, rep, p_exceed) |>
   summarise(
     mean_q = mean(q),
     sd_q   = sd(q),
@@ -803,18 +888,17 @@ surv_summ <- surv_yr |>
 
 # Year-agnostic quantile of weight at each exceedance probability
 surv_all <- exp_oct1 |>
-  group_by(hab_type, label) |>
+  group_by(hab_type, label, rep) |>
   reframe(
     p_exceed = rev(p_grid),
     q        = quantile(weight, probs = 1 - rev(p_grid))
   )
 
 # plot size spectra
-ggplot(surv_summ, aes(x = mean_q, y = p_exceed, color = hab_type, fill = hab_type, group = hab_type)) +
-  geom_line(data = surv_yr, aes(x = q, y = p_exceed, color = hab_type, fill = hab_type, group = interaction(hab_type, year)),
-            linewidth = 0.3, alpha = 0.3, inherit.aes = FALSE) +
-  geom_line(linewidth = 1.2, color = "black") +
-  geom_line(linewidth = 0.85) +
+ggplot(surv_summ, aes(x = mean_q, y = p_exceed, color = hab_type, fill = hab_type,
+                      group = interaction(hab_type, rep))) +
+  geom_ribbon(aes(xmin = pmax(0, mean_q - sd_q), xmax = mean_q + sd_q), alpha = 0.12, color = NA) +
+  geom_line(linewidth = 0.5) +
   # scale_x_log10(breaks = c(10, 100, 500, 1500),
   #               labels = scales::label_number()) +
   # scale_y_log10(breaks = c(0.001, 0.01, 0.1, 1),
@@ -826,7 +910,7 @@ ggplot(surv_summ, aes(x = mean_q, y = p_exceed, color = hab_type, fill = hab_typ
     x = "Body weight (g)",
     y = "P(weight \u2265 x)",
     title = "Size spectra: empirical complementary CDF by scenario (Oct 1 census)",
-    subtitle = "Bold line = mean across years; thin lines = year-specific ECDFs"
+    subtitle = "Lines = among-year mean for each replicate; ribbons = \u00b11 SD among years"
   ) +
   theme_bw(base_size = 12) +
   theme(
@@ -869,7 +953,7 @@ ggplot(surv_summ, aes(x = mean_q, y = p_exceed, color = hab_type, fill = hab_typ
 
 Shifts in size spectra could driven by changes in growth regimes: mean weight-at-age.
 
-Mean weight at each integer age class, pooled across all Oct 1 experimental-period censuses, compared across scenarios. Lines colored from blue (cold-dominant) to red/orange (warm-dominant). Means are only calculated for age classes with 5 or more individuals.
+Mean weight at each integer age class in the Oct 1 experimental-period censuses, compared across scenarios. Mean weight-at-age is calculated within each replicate (seed), pooling individuals across experimental years and using only age classes with 5 or more individuals; lines show the mean for each replicate (5 per scenario) and ribbons show $$\\pm$$ 1 SD among individuals. In the first plot, lines are colored from blue (cold-dominant) to red/orange (warm-dominant). The pooled `waa_scen` table (all replicates and years) is retained for the decomposition and manuscript figure below.
 
 *Note that warm habitat doesn't appear to appreciably benefit maximum/asymptotic size until 50% cold, likely because access to warm habitats benefits juvenile growth (and perhaps survival?), and this slows growth of older individuals via density dependence.*
 
@@ -879,6 +963,7 @@ Mean weight at each integer age class, pooled across all Oct 1 experimental-peri
 #| fig-width: 9
 #| fig-height: 6
 
+# Pooled across replicates and years (used by the downstream decomposition and manuscript chunks)
 waa_scen <- exp_oct1 |>
   group_by(hab_type, label, prop_cold, age_class) |>
   summarise(
@@ -889,49 +974,52 @@ waa_scen <- exp_oct1 |>
   ) |>
   filter(n >= 5)
 
+# Within each replicate: mean and SD of individual weights pooled across experimental years
+# (age classes with >= 5 fish)
+waa_rep <- exp_oct1 |>
+  group_by(hab_type, label, prop_cold, rep, age_class) |>
+  summarise(mean_wt = mean(weight), sd_wt = sd(weight), n = n(), .groups = "drop") |>
+  filter(n >= 5)
+
 age_breaks_scen <- sort(unique(waa_scen$age_class))
 
+waa_theme <- list(
+  scale_x_continuous(breaks = age_breaks_scen),
+  theme_bw(base_size = 12),
+  theme(legend.position = "right", panel.grid = element_blank())
+)
 
-ggplot(waa_scen, aes(x = age_class, y = mean_wt,
-                      color = label, fill = label)) +
+# Colored by cold proportion, faceted by habitat scenario
+ggplot(waa_rep, aes(x = age_class, y = mean_wt, color = label, fill = label,
+                    group = interaction(label, rep))) +
   geom_ribbon(aes(ymin = pmax(0, mean_wt - sd_wt), ymax = mean_wt + sd_wt),
-              alpha = 0.3, color = NA) +
-  geom_line(linewidth = 1, linetype = "solid") +
-  geom_point(aes(shape = hab_type), size = 2.5, shape = 16) +
+              alpha = 0.08, color = NA) +
+  geom_line(linewidth = 0.5) +
   scale_color_manual(values = scen_pal, name = "Scenario") +
   scale_fill_manual(values  = scen_pal, name = "Scenario") +
-  # scale_linetype_manual(values = hab_lty,   name = "Habitat") +
-  # scale_shape_manual(  values = hab_shape,  name = "Habitat") +
-  scale_x_continuous(breaks = age_breaks_scen) +
   labs(
     x = "Age class (years)", y = "Mean weight (g)",
     title = "Mean weight-at-age by scenario (Oct 1, experimental period)",
-    subtitle = "Ribbon = \u00b11 SD; pooled across experimental years"
+    subtitle = "One line per replicate; ribbon = \u00b11 SD among individuals, pooled across experimental years"
   ) +
-  theme_bw(base_size = 12) +
-  theme(legend.position = "right", panel.grid = element_blank()) +
-  facet_wrap(~label) + 
+  waa_theme +
   facet_wrap(~hab_type)
 
 
-ggplot(waa_scen, aes(x = age_class, y = mean_wt,
-                      color = hab_type, fill = hab_type)) +
+# Colored by habitat scenario, faceted by cold proportion
+ggplot(waa_rep, aes(x = age_class, y = mean_wt, color = hab_type, fill = hab_type,
+                    group = interaction(hab_type, rep))) +
   geom_ribbon(aes(ymin = pmax(0, mean_wt - sd_wt), ymax = mean_wt + sd_wt),
-              alpha = 0.3, color = NA) +
-  geom_line(linewidth = 1, linetype = "solid") +
-  geom_point(aes(shape = hab_type), size = 2.5, shape = 16) +
+              alpha = 0.12, color = NA) +
+  geom_line(linewidth = 0.5) +
   scale_color_manual(values = hab_cols, name = "Scenario") +
   scale_fill_manual(values  = hab_cols, name = "Scenario") +
-  # scale_linetype_manual(values = hab_lty,   name = "Habitat") +
-  # scale_shape_manual(  values = hab_shape,  name = "Habitat") +
-  scale_x_continuous(breaks = age_breaks_scen) +
   labs(
     x = "Age class (years)", y = "Mean weight (g)",
     title = "Mean weight-at-age by scenario (Oct 1, experimental period)",
-    subtitle = "Ribbon = \u00b11 SD; pooled across experimental years"
+    subtitle = "One line per replicate; ribbon = \u00b11 SD among individuals, pooled across experimental years"
   ) +
-  theme_bw(base_size = 12) +
-  theme(legend.position = "right", panel.grid = element_blank()) +
+  waa_theme +
   facet_wrap(~label)
 
 ```
@@ -941,7 +1029,7 @@ ggplot(waa_scen, aes(x = age_class, y = mean_wt,
 
 Shifts in size spectra could also be driving by shifting age structure. 
 
-(Top) Mean proportion of total abundance at each age class during the experimental period, compared across scenarios.(Bottom) Difference in proportional abundance at each age class relative to cold-only, averaged across years. Negative values indicate age classes that are proportionally less abundant in warm-habitat scenarios; positive values indicate age classes that are proportionally more abundant. 
+(Top) Mean proportion of total abundance at each age class during the experimental period, compared across scenarios. (Bottom) Difference in proportional abundance at each age class relative to cold-only, calculated for each year within a replicate (paired by seed) and averaged across years. Lines are the among-year means for each replicate (5 per scenario) and ribbons are $$\\pm$$ 1 SD among years. Negative values indicate age classes that are proportionally less abundant in warm-habitat scenarios; positive values indicate age classes that are proportionally more abundant. 
 
 ```{r}
 #| fig-width: 9
@@ -949,44 +1037,44 @@ Shifts in size spectra could also be driving by shifting age structure.
 
 # Per-year counts and biomass by age class (fill zeros for absent classes)
 age_yr_scen <- exp_oct1 |>
-  group_by(hab_type, label, prop_cold, year, age_class) |>
+  group_by(hab_type, label, prop_cold, rep, year, age_class) |>
   summarise(n = n(), biomass_kg = sum(weight) / 1000, .groups = "drop") |>
-  complete(nesting(hab_type, label, prop_cold), year, age_class,
+  complete(nesting(hab_type, label, prop_cold, rep), year, age_class,
            fill = list(n = 0, biomass_kg = 0))
 
 # Per-year proportional abundance — shared by absolute and difference plots
 prop_n_yr <- age_yr_scen |>
-  group_by(hab_type, label, prop_cold, year) |>
+  group_by(hab_type, label, prop_cold, rep, year) |>
   mutate(prop_n = n / sum(n)) |>
   ungroup()
 
-# Cold-only reference proportions for difference plot
+# Cold-only reference proportions for difference plot (paired by replicate seed and year)
 cold_ref <- prop_n_yr |>
   filter(hab_type == "Cold only") |>
-  select(label, year, age_class, prop_ref = prop_n)
+  select(label, rep, year, age_class, prop_ref = prop_n)
 
-# Proportional abundance summarised across years
+# Proportional abundance summarised across years, within each replicate
 prop_n_scen <- prop_n_yr |>
-  group_by(hab_type, label, prop_cold, age_class) |>
+  group_by(hab_type, label, prop_cold, rep, age_class) |>
   summarise(mean_prop = mean(prop_n), sd_prop = sd(prop_n), .groups = "drop") |>
   filter(mean_prop > 0)
 
 # Proportional biomass by age class
 prop_b_scen <- age_yr_scen |>
-  group_by(hab_type, label, prop_cold, year) |>
+  group_by(hab_type, label, prop_cold, rep, year) |>
   mutate(prop = biomass_kg / sum(biomass_kg)) |>
   ungroup() |>
-  group_by(hab_type, label, prop_cold, age_class) |>
+  group_by(hab_type, label, prop_cold, rep, age_class) |>
   summarise(mean_prop = mean(prop), sd_prop = sd(prop), .groups = "drop") |>
   filter(mean_prop > 0)
 
-# Difference from cold-only, summarised across years
+# Difference from cold-only (same replicate and year), summarised across years within each replicate
 # (prop_n_yr and cold_ref computed in the chunk above)
 diff_n_scen <- prop_n_yr |>
   filter(hab_type != "Cold only") |>
-  left_join(cold_ref, by = c("label", "year", "age_class")) |>
+  left_join(cold_ref, by = c("label", "rep", "year", "age_class")) |>
   mutate(diff = prop_n - prop_ref) |>
-  group_by(hab_type, label, prop_cold, age_class) |>
+  group_by(hab_type, label, prop_cold, rep, age_class) |>
   summarise(
     mean_diff = mean(diff, na.rm = TRUE),
     sd_diff   = sd(diff,   na.rm = TRUE),
@@ -1043,10 +1131,9 @@ diff_n_scen <- diff_n_scen |>
 # proportional abundance
 # p_prop_n <- age_struct_plot(prop_n_scen, "(A) Proportion of total abundance by age class") + coord_cartesian(ylim = c(0,0.35))
 age_breaks_struct <- sort(unique(c(prop_n_scen$age_class, prop_b_scen$age_class)))
-p_prop_n <- ggplot(prop_n_scen, aes(x = age_class, y = mean_prop, color = hab_type, fill = hab_type, group = interaction(label, hab_type))) +
-    geom_ribbon(aes(ymin = pmax(0, mean_prop - sd_prop), ymax = mean_prop + sd_prop), alpha = 0.2, color = NA) +
-    geom_line(linewidth = 0.9) +
-    geom_point(size = 2, shape = 16) +
+p_prop_n <- ggplot(prop_n_scen, aes(x = age_class, y = mean_prop, color = hab_type, fill = hab_type, group = interaction(label, hab_type, rep))) +
+    geom_ribbon(aes(ymin = pmax(0, mean_prop - sd_prop), ymax = mean_prop + sd_prop), alpha = 0.1, color = NA) +
+    geom_line(linewidth = 0.5) +
     scale_color_manual(values = hab_cols, name = "Habitat") +
     scale_fill_manual(values  = hab_cols, name = "Habitat") +
     # scale_linetype_manual(values = hab_lty,   name = "Habitat") +
@@ -1063,12 +1150,11 @@ p_prop_n <- ggplot(prop_n_scen, aes(x = age_class, y = mean_prop, color = hab_ty
 # proportional difference
 p_diff_n <- ggplot(diff_n_scen,
        aes(x = age_class, y = mean_diff,
-           color = hab_type, fill = hab_type, group = hab_type)) +
+           color = hab_type, fill = hab_type, group = interaction(hab_type, rep))) +
   geom_hline(yintercept = 0, linewidth = 0.4, linetype = "dashed") +
   geom_ribbon(aes(ymin = mean_diff - sd_diff, ymax = mean_diff + sd_diff),
-              alpha = 0.2, color = NA) +
-  geom_line(linewidth = 0.85) +
-  geom_point(size = 2, shape = 16) +
+              alpha = 0.1, color = NA) +
+  geom_line(linewidth = 0.5) +
   geom_text(data = diff_no_data, inherit.aes = FALSE,
             aes(x = -Inf, y = Inf, label = note),
             hjust = -0.1, vjust = 1.3, size = 3, color = "grey40") +
@@ -1093,6 +1179,189 @@ p_prop_n / p_diff_n
 The dominant patterns. At moderate cold proportions (75-50%), there are proportionally fewer young fish and more old fish, indicating that this amount of warm habitat benefits adult survival. This pattern switches at low cold proportions and under high-P, where there are proportionally more young fish and fewer older fish, consistent with previous findings that adult survival may decrease under these conditions.
 
 
+#### Age-specific survival
+
+Age structure reflects age-specific survival. Apparent annual survival is the fraction of fish alive at age class *a* on the Oct 1 census of year *y* that are alive at age class *a* + 1 on the Oct 1 census of year *y* + 1. The population is closed (no immigration), so this is true survival through the following year, including spawning and other mortality.
+
+Old age classes are rare in any one year, so survival is estimated by pooling across years: total fish alive at age *a* + 1 in the following census divided by total fish at age *a*, summed over all years. An age class is shown if at least 20 fish are pooled across years, and only for an unbroken run of age classes starting at age 0. Survival is estimated separately for each replicate (seed), giving 5 lines per habitat scenario. Uncertainty for each replicate is a 95% percentile interval from a bootstrap over years (1,000 resamples of the census years with replacement). The same resampled years are used for every scenario and replicate, and differences from cold-only are calculated against the cold-only run with the same seed, so they are paired. Because adjacent years share overlapping cohorts, years are not strictly independent and the intervals are likely somewhat too narrow. Each ribbon reflects only variation among years within a single simulation run; variation among replicates is seen in the spread of the lines. An age class is shown for a replicate only if at least 20 fish are pooled for that replicate, so the oldest ages can differ among replicates.
+
+(Top) Apparent annual survival by age class, compared across scenarios. (Bottom) Difference in survival relative to cold-only, with the paired bootstrap interval. Negative values indicate lower survival in warm-habitat scenarios.
+
+```{r}
+#| label: surv-boot-data
+
+set.seed(7316)
+n_boot   <- 1000
+min_pool <- 20  # minimum pooled fish at an age class to estimate survival
+
+surv_years <- sort(unique(exp_oct1$year))
+surv_ages  <- 0:max(exp_oct1$age_class)
+# The last year has no following census
+start_years <- surv_years[-length(surv_years)]
+
+# Bootstrap weights (n_boot x years): number of times each year is drawn.
+# Shared across scenarios and replicates so comparisons with cold-only are paired.
+boot_w <- t(rmultinom(n_boot, size = length(start_years), prob = rep(1, length(start_years))))
+
+surv_counts <- exp_oct1 |>
+  count(hab_type, label, rep, year, age_class, name = "n")
+
+# Bootstrap one scenario x replicate: pooled survival by age (and its cumulative product) for each resample
+boot_scen <- function(h, l, r) {
+  d <- filter(surv_counts, hab_type == h, label == l, rep == r)
+  m <- matrix(0, length(surv_years), length(surv_ages))
+  m[cbind(match(d$year, surv_years), match(d$age_class, surv_ages))] <- d$n
+
+  n_start <- m[-nrow(m), , drop = FALSE]                                       # age a, years 1..T-1
+  n_next  <- cbind(m[-1, -1, drop = FALSE], 0)                                 # age a + 1, years 2..T
+
+  # Contiguous run of age classes from 0 with enough pooled fish
+  enough <- colSums(n_start) >= min_pool
+  last   <- if (all(enough)) length(enough) else which(!enough)[1] - 1L
+  if (last == 0L) return(NULL)
+  k <- seq_len(last)
+
+  s_boot <- (boot_w %*% n_next[, k, drop = FALSE]) / (boot_w %*% n_start[, k, drop = FALSE])
+  s_boot[!is.finite(s_boot)] <- NA
+  s_obs  <- colSums(n_next[, k, drop = FALSE]) / colSums(n_start[, k, drop = FALSE])
+
+  list(age = surv_ages[k], s_obs = s_obs, s_boot = s_boot,
+       lx_boot = t(apply(s_boot, 1, cumprod)))
+}
+
+ci_lo <- \(x) quantile(x, 0.025, na.rm = TRUE, names = FALSE)
+ci_hi <- \(x) quantile(x, 0.975, na.rm = TRUE, names = FALSE)
+
+boot_ids <- distinct(surv_counts, hab_type, label, rep) |>
+  mutate(hab_type = as.character(hab_type), label = as.character(label))
+surv_boot <- Map(boot_scen, boot_ids$hab_type, boot_ids$label, boot_ids$rep)
+names(surv_boot) <- paste(boot_ids$hab_type, boot_ids$label, boot_ids$rep, sep = "|")
+surv_boot <- Filter(Negate(is.null), surv_boot)
+
+hab_lvls <- levels(exp_oct1$hab_type)
+lab_lvls <- levels(exp_oct1$label)
+
+# Per-scenario survival and survivorship (age_to = age reached; age_to = 0 anchored at 100%)
+surv_scen <- bind_rows(lapply(names(surv_boot), \(nm) {
+  p <- strsplit(nm, "|", fixed = TRUE)[[1]]; b <- surv_boot[[nm]]
+  tibble(hab_type = p[1], label = p[2], rep = as.integer(p[3]), age_class = b$age, age_to = b$age + 1L,
+         surv = b$s_obs, surv_lo = apply(b$s_boot, 2, ci_lo), surv_hi = apply(b$s_boot, 2, ci_hi),
+         lx = cumprod(b$s_obs), lx_lo = apply(b$lx_boot, 2, ci_lo), lx_hi = apply(b$lx_boot, 2, ci_hi))
+})) |>
+  mutate(hab_type = factor(hab_type, levels = hab_lvls), label = factor(label, levels = lab_lvls))
+
+# Paired differences (survival) and ratios (survivorship) relative to cold-only
+surv_diff <- bind_rows(lapply(names(surv_boot), \(nm) {
+  p <- strsplit(nm, "|", fixed = TRUE)[[1]]
+  # Reference: cold-only run with the same seed (replicate)
+  ref <- surv_boot[[paste("Cold only", p[2], p[3], sep = "|")]]
+  if (p[1] == "Cold only" || is.null(ref)) return(NULL)
+  b  <- surv_boot[[nm]]
+  k  <- intersect(b$age, ref$age)
+  ib <- match(k, b$age); ir <- match(k, ref$age)
+  d_boot <- b$s_boot[, ib, drop = FALSE] - ref$s_boot[, ir, drop = FALSE]
+  r_boot <- b$lx_boot[, ib, drop = FALSE] / ref$lx_boot[, ir, drop = FALSE]
+  r_boot[!is.finite(r_boot)] <- NA
+  tibble(hab_type = p[1], label = p[2], rep = as.integer(p[3]), age_class = k, age_to = k + 1L,
+         d_surv = b$s_obs[ib] - ref$s_obs[ir], d_lo = apply(d_boot, 2, ci_lo), d_hi = apply(d_boot, 2, ci_hi),
+         ratio = cumprod(b$s_obs)[ib] / cumprod(ref$s_obs)[ir],
+         r_lo = apply(r_boot, 2, ci_lo), r_hi = apply(r_boot, 2, ci_hi))
+})) |>
+  mutate(hab_type = factor(hab_type, levels = hab_lvls), label = factor(label, levels = lab_lvls))
+```
+
+```{r}
+#| label: fig-age-survival
+#| fig-width: 12
+#| fig-height: 6.5
+
+surv_age_breaks <- sort(unique(surv_scen$age_class))
+
+p_surv <- ggplot(surv_scen, aes(x = age_class, y = surv, color = hab_type, fill = hab_type, group = interaction(hab_type, rep))) +
+  geom_ribbon(aes(ymin = surv_lo, ymax = pmin(1, surv_hi)), alpha = 0.1, color = NA) +
+  geom_line(linewidth = 0.5) +
+  scale_color_manual(values = hab_cols, name = "Habitat") +
+  scale_fill_manual(values  = hab_cols, name = "Habitat") +
+  scale_x_continuous(breaks = surv_age_breaks, guide = guide_axis(check.overlap = TRUE)) +
+  scale_y_continuous(labels = scales::label_percent(accuracy = 1)) +
+  # drop = FALSE keeps panels with no data (e.g. 100% cold comparison) aligned across rows
+  facet_wrap(~label, nrow = 1, drop = FALSE) +
+  labs(x = NULL, y = "Apparent annual survival") +
+  theme_bw(base_size = 12) +
+  theme(panel.grid = element_blank(), axis.text.x = element_blank(), legend.position = "top") +
+  coord_cartesian(ylim = c(0, 1))
+
+p_surv_diff <- ggplot(surv_diff, aes(x = age_class, y = d_surv, color = hab_type, fill = hab_type, group = interaction(hab_type, rep))) +
+  geom_hline(yintercept = 0, linewidth = 0.4, linetype = "dashed") +
+  geom_ribbon(aes(ymin = d_lo, ymax = d_hi), alpha = 0.1, color = NA) +
+  geom_line(linewidth = 0.5) +
+  scale_color_manual(values = hab_cols[c("Cold + Warm", "Cold + Warm (high P)")], name = NULL) +
+  scale_fill_manual(values  = hab_cols[c("Cold + Warm", "Cold + Warm (high P)")], name = NULL) +
+  scale_x_continuous(breaks = surv_age_breaks, guide = guide_axis(check.overlap = TRUE)) +
+  scale_y_continuous(labels = scales::label_percent(accuracy = 1)) +
+  facet_wrap(~label, nrow = 1, drop = FALSE) +
+  labs(x = "Age class (years)", y = "Difference in survival\n(warm scenario \u2212 cold only)") +
+  theme_bw(base_size = 12) +
+  theme(panel.grid = element_blank(), legend.position = "none",
+        strip.text = element_blank(), strip.background = element_blank())
+
+p_surv / p_surv_diff
+```
+
+
+##### Survivorship
+
+Survivorship is the cumulative product of age-specific survival: the proportion of fish alive at the first (age 0) Oct 1 census that survive to each age. It is calculated from the pooled age-specific survival estimates above, so it is a period (cross-sectional) life table rather than the fate of a single cohort. Each bootstrap resample of years gives its own cumulative product, and ribbons are 95% percentile intervals. The y-axis is logarithmic, so a constant annual survival rate plots as a straight line and a steepening line indicates declining survival at older ages.
+
+(Top) Survivorship by age. (Bottom) Ratio of warm-scenario to cold-only survivorship (paired by bootstrap resample), showing how survival differences accumulate with age. Ratios above 1 mean a larger fraction of the cohort survives to that age than in the cold-only scenario. Ratios at the oldest ages rest on few fish and are highly uncertain.
+
+```{r}
+#| label: fig-survivorship
+#| fig-width: 12
+#| fig-height: 6.5
+
+# Uses surv_scen and surv_diff from the surv-boot-data chunk above
+lx_breaks <- 0:max(surv_scen$age_to)
+
+lx_scen <- surv_scen |>
+  # Age-0 anchor: 100% alive at the first census
+  bind_rows(
+    distinct(surv_scen, hab_type, label, rep) |>
+      mutate(age_to = 0L, lx = 1, lx_lo = 1, lx_hi = 1)
+  )
+
+p_lx <- ggplot(lx_scen, aes(x = age_to, y = lx, color = hab_type, fill = hab_type, group = interaction(hab_type, rep))) +
+  geom_ribbon(aes(ymin = pmax(1e-3, lx_lo), ymax = pmin(1, lx_hi)), alpha = 0.1, color = NA) +
+  geom_line(linewidth = 0.5) +
+  scale_color_manual(values = hab_cols, name = "Habitat") +
+  scale_fill_manual(values  = hab_cols, name = "Habitat") +
+  scale_x_continuous(breaks = lx_breaks, guide = guide_axis(check.overlap = TRUE)) +
+  scale_y_log10(breaks = c(0.001, 0.01, 0.1, 1), labels = scales::label_percent(accuracy = 0.1)) +
+  facet_wrap(~label, nrow = 1, drop = FALSE) +
+  labs(x = NULL, y = "Survivorship\n(proportion surviving to age)") +
+  theme_bw(base_size = 12) +
+  theme(panel.grid = element_blank(), axis.text.x = element_blank(), legend.position = "top") +
+  coord_cartesian(ylim = c(0.001, 1))
+
+p_lx_ratio <- ggplot(surv_diff, aes(x = age_to, y = ratio, color = hab_type, fill = hab_type, group = interaction(hab_type, rep))) +
+  geom_hline(yintercept = 1, linewidth = 0.4, linetype = "dashed") +
+  geom_ribbon(aes(ymin = pmax(0.01, r_lo), ymax = r_hi), alpha = 0.1, color = NA) +
+  geom_line(linewidth = 0.5) +
+  scale_color_manual(values = hab_cols[c("Cold + Warm", "Cold + Warm (high P)")], name = NULL) +
+  scale_fill_manual(values  = hab_cols[c("Cold + Warm", "Cold + Warm (high P)")], name = NULL) +
+  scale_x_continuous(breaks = lx_breaks, guide = guide_axis(check.overlap = TRUE)) +
+  scale_y_log10(breaks = c(0.1, 0.25, 0.5, 1, 2, 4, 10)) +
+  facet_wrap(~label, nrow = 1, drop = FALSE) +
+  labs(x = "Age (years)", y = "Survivorship ratio\n(warm scenario / cold only)") +
+  theme_bw(base_size = 12) +
+  theme(panel.grid = element_blank(), legend.position = "none",
+        strip.text = element_blank(), strip.background = element_blank()) +
+  coord_cartesian(ylim = c(0.1, 10))
+
+p_lx / p_lx_ratio
+```
+
+
 #### Counterfactual decomposition of size spectra
 
 To attribute the shift in P(size) across habitat types to its two components — age structure and growth — four synthetic populations are constructed for each scenario via resampling:
@@ -1104,7 +1373,7 @@ To attribute the shift in P(size) across habitat types to its two components —
 | CF: age structure effect | Alt | Cold only | What if age structure shifted but growth didn't? |
 | Observed alt | Alt | Alt | Full warm-habitat effect |
 
-Age structure determines line color (blue = cold-only ages, orange/red = warm-habitat ages); solid = observed, dashed = counterfactual. If the dashed line of a given color lies close to the solid line of the *other* color, that component alone explains most of the shift.
+Each decomposition is done separately within each replicate (seed), using that replicate's cold-only and warm runs, giving 5 lines per curve. Age structure determines line color (blue = cold-only ages, orange/red = warm-habitat ages); solid = observed, dashed = counterfactual. If the dashed line of a given color lies close to the solid line of the *other* color, that component alone explains most of the shift.
 
 ```{r}
 #| fig-width: 10
@@ -1114,23 +1383,24 @@ Age structure determines line color (blue = cold-only ages, orange/red = warm-ha
 set.seed(3847)
 n_draws <- 20000
 
-# Empirical age-class probabilities per hab_type × label
+# Empirical age-class probabilities per hab_type × label × replicate
 age_probs_cf <- exp_oct1 |>
-  count(hab_type, label, age_class) |>
-  group_by(hab_type, label) |>
+  count(hab_type, label, rep, age_class) |>
+  group_by(hab_type, label, rep) |>
   mutate(p_age = n / sum(n)) |>
   ungroup()
 
 # Weight pools as nested lists for fast sampling
 weight_pools_cf <- exp_oct1 |>
-  select(hab_type, label, age_class, weight) |>
-  group_by(hab_type, label, age_class) |>
+  select(hab_type, label, rep, age_class, weight) |>
+  group_by(hab_type, label, rep, age_class) |>
   summarise(weights = list(weight), .groups = "drop")
 
-# Sample ages from age_hab; sample weights from wt_hab's empirical P(size | age)
-draw_cf <- function(age_hab, wt_hab, focal_label, n = n_draws) {
-  ap   <- age_probs_cf  |> filter(hab_type == age_hab, label == focal_label)
-  wp   <- weight_pools_cf |> filter(hab_type == wt_hab,  label == focal_label)
+# Sample ages from age_hab; sample weights from wt_hab's empirical P(size | age).
+# All draws for a replicate use that replicate's runs only (same seed across habitats).
+draw_cf <- function(age_hab, wt_hab, focal_label, focal_rep, n = n_draws) {
+  ap   <- age_probs_cf  |> filter(hab_type == age_hab, label == focal_label, rep == focal_rep)
+  wp   <- weight_pools_cf |> filter(hab_type == wt_hab,  label == focal_label, rep == focal_rep)
   ages <- sample(ap$age_class, size = n, replace = TRUE, prob = ap$p_age)
   wts  <- numeric(n)
   for (a in unique(ages)) {
@@ -1147,7 +1417,7 @@ compute_ccdf_vec <- function(w, n_grid = 300) {
   tibble(q = quantile(w, probs = p_cum, na.rm = TRUE), p_exceed = 1 - p_cum)
 }
 
-# Build all counterfactual CCDFs: 5 labels × 2 alt habs × 4 scenarios
+# Build all counterfactual CCDFs: labels × 2 alt habs × replicates × 4 scenarios
 ref_hab  <- "Cold only"
 alt_habs <- c("Cold + Warm", "Cold + Warm (high P)")
 labs_vec <- levels(exp_oct1$label)
@@ -1155,20 +1425,22 @@ labs_vec <- levels(exp_oct1$label)
 cf_rows <- list()
 for (lab in labs_vec) {
   for (alt in alt_habs) {
-    # Skip labels lacking either run (100% cold has no warm run; 5% cold-only went extinct)
-    has_both <- all(c(ref_hab, alt) %in% age_probs_cf$hab_type[age_probs_cf$label == lab])
-    if (!has_both) next
-    scens <- list(
-      list(age_h = ref_hab, wt_h = ref_hab, obs = TRUE),
-      list(age_h = ref_hab, wt_h = alt,     obs = FALSE),
-      list(age_h = alt,     wt_h = ref_hab, obs = FALSE),
-      list(age_h = alt,     wt_h = alt,     obs = TRUE)
-    )
-    for (sc in scens) {
-      w <- draw_cf(sc$age_h, sc$wt_h, lab)
-      cf_rows[[length(cf_rows) + 1]] <- compute_ccdf_vec(w) |>
-        mutate(label = lab, alt_hab = alt,
-               age_hab = sc$age_h, wt_hab = sc$wt_h, observed = sc$obs)
+    for (r in sort(unique(exp_oct1$rep))) {
+      # Skip labels lacking either run (100% cold has no warm run; extinct runs are absent)
+      present <- age_probs_cf$hab_type[age_probs_cf$label == lab & age_probs_cf$rep == r]
+      if (!all(c(ref_hab, alt) %in% present)) next
+      scens <- list(
+        list(age_h = ref_hab, wt_h = ref_hab, obs = TRUE),
+        list(age_h = ref_hab, wt_h = alt,     obs = FALSE),
+        list(age_h = alt,     wt_h = ref_hab, obs = FALSE),
+        list(age_h = alt,     wt_h = alt,     obs = TRUE)
+      )
+      for (sc in scens) {
+        w <- draw_cf(sc$age_h, sc$wt_h, lab, r)
+        cf_rows[[length(cf_rows) + 1]] <- compute_ccdf_vec(w) |>
+          mutate(label = lab, alt_hab = alt, rep = r,
+                 age_hab = sc$age_h, wt_hab = sc$wt_h, observed = sc$obs)
+      }
     }
   }
 }
@@ -1182,10 +1454,10 @@ make_cf_plot <- function(alt, title_suffix) {
   cf_df |>
     filter(alt_hab == alt) |>
     mutate(linetype = if_else(observed, "Observed", "Counterfactual"),
-           grp = interaction(age_hab, wt_hab)) |>
+           grp = interaction(age_hab, wt_hab, rep)) |>
     ggplot(aes(x = q, y = p_exceed,
                color = age_hab, linetype = linetype, group = grp)) +
-    geom_line(linewidth = 0.8) +
+    geom_line(linewidth = 0.4, alpha = 0.8) +
     # scale_x_log10(breaks = c(10, 100, 500, 1500),
     #               labels = scales::label_number()) +
     # scale_y_log10(breaks = c(0.001, 0.01, 0.1, 1),
@@ -1198,7 +1470,7 @@ make_cf_plot <- function(alt, title_suffix) {
     labs(x = "Body weight (g, log scale)", y = "P(weight \u2265 x)",
          title = paste("Counterfactual decomposition: Cold only vs.", title_suffix),
          subtitle = paste0(
-           "Solid = observed  |  Dashed = counterfactual\n",
+           "One line per replicate (5 per curve)  |  Solid = observed  |  Dashed = counterfactual\n",
            "Blue dashed: Cold Only age structure + ", title_suffix, " growth  \u2192  growth effect alone\n",
            "Orange/red dashed: ", title_suffix,
            " age structure + Cold Only growth  \u2192  age structure effect alone"
@@ -1238,31 +1510,41 @@ trapz_area <- function(x, y) {
 
 q_ref <- cf_df |>
   filter(age_hab == "Cold only", wt_hab == "Cold only") |>
-  select(label, alt_hab, p_exceed, q_ref = q)
+  select(label, alt_hab, rep, p_exceed, q_ref = q)
 
-area_df <- cf_df |>
+# Per-replicate areas (reference = cold-only run with the same seed)
+area_rep <- cf_df |>
   filter(!(age_hab == "Cold only" & wt_hab == "Cold only")) |>
-  left_join(q_ref, by = c("label", "alt_hab", "p_exceed")) |>
-  group_by(label, alt_hab, age_hab, wt_hab, observed) |>
-  summarise(area = trapz_area(p_exceed, q - q_ref), .groups = "drop") %>%
-  left_join(scen_meta)
+  left_join(q_ref, by = c("label", "alt_hab", "rep", "p_exceed")) |>
+  group_by(label, alt_hab, rep, age_hab, wt_hab, observed) |>
+  summarise(area = trapz_area(p_exceed, q - q_ref), .groups = "drop") |>
+  left_join(scen_meta, by = "label")
 
-frac_df <- area_df |>
+# Mean among replicates (used by the bars below and the manuscript figure)
+area_df <- area_rep |>
+  group_by(label, alt_hab, age_hab, wt_hab, observed, scen_key, prop_cold) |>
+  summarise(area = mean(area), .groups = "drop")
+
+component_lvls <- c("Growth", "Age structure (survival)", "Interaction (residual)")
+
+frac_rep <- area_rep |>
   mutate(component = case_when(
     observed == TRUE  & age_hab != "Cold only" ~ "Total",
-    observed == FALSE & age_hab != "Cold only" ~ "Age structure",
+    observed == FALSE & age_hab != "Cold only" ~ "Age structure (survival)",
     observed == FALSE & age_hab == "Cold only" ~ "Growth"
   )) |>
-  select(label, scen_key, prop_cold, alt_hab, component, area) |>
+  select(label, scen_key, prop_cold, alt_hab, rep, component, area) |>
   pivot_wider(names_from = component, values_from = area) |>
-  mutate(`Interaction (residual)` = Total - `Age structure` - Growth) |>
-  pivot_longer(c(Growth, `Age structure`, `Interaction (residual)`),
+  mutate(`Interaction (residual)` = Total - `Age structure (survival)` - Growth) |>
+  pivot_longer(c(Growth, `Age structure (survival)`, `Interaction (residual)`),
                names_to = "component", values_to = "area") |>
-  mutate(
-    component = factor(component, levels = c("Growth", "Age structure", "Interaction (residual)")),
-    label     = factor(label, levels = levels(exp_oct1$label))
-  ) %>%
-  left_join(scen_meta)
+  mutate(component = factor(component, levels = component_lvls),
+         label     = factor(label, levels = levels(exp_oct1$label)))
+
+# Mean among replicates of each additive component
+frac_df <- frac_rep |>
+  group_by(label, scen_key, prop_cold, alt_hab, component) |>
+  summarise(area = mean(area), .groups = "drop")
 
 ggplot(frac_df, aes(x = scen_key, y = area, fill = component)) +
   geom_col(position = "stack") +
@@ -1274,15 +1556,20 @@ ggplot(frac_df, aes(x = scen_key, y = area, fill = component)) +
   #   aes(x = label, xend = label, y = 0, yend = area),
   #   inherit.aes = FALSE
   # ) +
+  # Observed total shift: mean among replicates (large diamond) and each replicate (small points)
+  # geom_point(
+  #   data = area_rep |> filter(observed == TRUE, age_hab != "Cold only"),
+  #   aes(x = scen_key, y = area),
+  #   inherit.aes = FALSE, shape = 16, size = 1.2, alpha = 0.6,
+  #   position = position_jitter(width = 0.15, height = 0)
+  # ) +
   geom_point(
-    data = area_df |>
-      filter(observed == TRUE, age_hab != "Cold only") |>
-      mutate(label = factor(label, levels = levels(exp_oct1$label))),
+    data = area_df |> filter(observed == TRUE, age_hab != "Cold only"),
     aes(x = scen_key, y = area),
     inherit.aes = FALSE, shape = 18, size = 4
   ) +
   scale_fill_manual(
-    values = c("Growth" = "#FC8D59", "Age structure" = "#6BAED6",
+    values = c("Growth" = "#FC8D59", "Age structure (survival)" = "#6BAED6",
                "Interaction (residual)" = "#B2DF8A"),
     name = "Mechanism"
   ) +
@@ -1292,7 +1579,7 @@ ggplot(frac_df, aes(x = scen_key, y = area, fill = component)) +
     x = "Cold-habitat proportion (%)",
     y = "Contribution to mean weight shift (g)",
     title = "Decomposition of size spectrum shift (area between CCDFs)",
-    subtitle = "Diamond = observed shift relative to cold-only\nBars = additive decomposition; negative bars = mechanism suppresses mean weight"
+    subtitle = "Diamond = observed shift (mean among replicates); small points = individual replicates\nBars = additive decomposition (mean among replicates); negative bars = mechanism suppresses mean weight"
   ) +
   theme_bw(base_size = 12) +
   theme(legend.position = "right", panel.grid = element_blank(),
@@ -1304,29 +1591,37 @@ The fractional contributions are:
 ```{r}
 #| label: tbl-cfact-fractions
 
-area_df |>
+area_rep |>
   mutate(component = case_when(
     observed == TRUE  & age_hab != "Cold only" ~ "Total",
-    observed == FALSE & age_hab != "Cold only" ~ "Age structure",
+    observed == FALSE & age_hab != "Cold only" ~ "Age structure (survival)",
     observed == FALSE & age_hab == "Cold only" ~ "Growth"
   )) |>
-  select(label, alt_hab, component, area) |>
+  select(label, alt_hab, rep, component, area) |>
   pivot_wider(names_from = component, values_from = area) |>
   mutate(
-    Interaction       = Total - `Age structure` - Growth,
-    `Total shift (g)` = round(Total, 1),
+    Interaction = Total - `Age structure (survival)` - Growth,
     # Denominator = sum of absolute component values so fractions always sum to 100%
-    abs_total         = abs(Growth) + abs(`Age structure`) + abs(Interaction),
-    `Growth (%)`        = paste0(round(abs(Growth)          / abs_total * 100, 1), "%"),
-    `Age structure (%)` = paste0(round(abs(`Age structure`)  / abs_total * 100, 1), "%"),
-    `Interaction (%)`   = paste0(round(abs(Interaction)      / abs_total * 100, 1), "%")
+    abs_total   = abs(Growth) + abs(`Age structure (survival)`) + abs(Interaction),
+    f_growth    = abs(Growth) / abs_total * 100,
+    f_age       = abs(`Age structure (survival)`) / abs_total * 100,
+    f_int       = abs(Interaction) / abs_total * 100
+  ) |>
+  # Fractions are computed within each replicate, then summarised among replicates
+  group_by(label, alt_hab) |>
+  summarise(
+    `Total shift (g)`              = sprintf("%.1f (%.1f to %.1f)", mean(Total), min(Total), max(Total)),
+    `Growth (%)`                   = sprintf("%.1f (%.1f)", mean(f_growth), sd(f_growth)),
+    `Age structure (survival) (%)` = sprintf("%.1f (%.1f)", mean(f_age), sd(f_age)),
+    `Interaction (%)`              = sprintf("%.1f (%.1f)", mean(f_int), sd(f_int)),
+    .groups = "drop"
   ) |>
   select(
     `Cold proportion` = label,
     Comparison        = alt_hab,
     `Total shift (g)`,
     `Growth (%)`,
-    `Age structure (%)`,
+    `Age structure (survival) (%)`,
     `Interaction (%)`
   ) |>
   arrange(Comparison, `Cold proportion`) |>
@@ -1334,6 +1629,8 @@ area_df |>
     align   = c("l", "l", "r", "r", "r", "r"),
     caption = paste(
       "Fractional contribution of each mechanism to the size spectrum shift,",
+      "computed within each replicate; values are the mean (SD) among replicates, and",
+      "the total shift is the mean (range) among replicates,",
       "measured as the area between counterfactual and reference CCDFs (equivalent",
       "to the difference in mean body weight, g). Fractions are the absolute",
       "contribution of each component divided by the sum of all absolute",
@@ -1344,7 +1641,217 @@ area_df |>
   )
 ```
 
-The interaction term (the residual after subtracting the growth and age-structure contributions) is not uniformly signed. Its sign and size depend on whether the two mechanisms reinforce or offset each other. At moderate cold proportions (50–25% cold) it is small and positive (+4 to +17 g, 3–9% of the summed component magnitudes). The clearest departure is at low cold proportions, especially under high P. There the interaction becomes large and negative (25% cold: −71 g, 12%; 10% cold: −164 g, 20%). This happens where the age-structure effect has turned negative (−29 and −88 g) and growth is at its largest (489 and 551 g). The negative interaction means the combined effect is sub-additive. The growth benefit of warm habitat is realized mainly by fish that survive to old ages and large sizes. Under low cold proportions, warm habitat also truncates the age structure, so the growth gain acts on a population with fewer old fish. As a result, the full effect (+388 and +300 g) is smaller than the sum of the growth and age-structure effects computed separately. In effect, the two mechanisms partly cancel each other, because the survival cost removes some of the individuals who would have carried the largest growth gains. Growth still dominates, so the net shift remains strongly positive. The same pattern appears, more weakly, in the base scenario at 10% cold (−24 g). At 95% cold the total shift is near zero (0.5 g in the base scenario, 6 g under high P). The interaction percentages there are therefore unstable and shouldn't be interpreted.
+The interaction term (the residual after subtracting the growth and age-structure contributions) is not uniformly signed. Its sign and size depend on whether the two mechanisms reinforce or offset each other. At moderate cold proportions (50–25% cold) it is small and positive (+4 to +17 g, 3–9% of the summed component magnitudes). The clearest departure is at low cold proportions, especially under high P. There the interaction becomes large and negative (25% cold: −71 g, 12%; 10% cold: −164 g, 20%). This happens where the age-structure effect has turned negative (−29 and −88 g) and growth is at its largest (489 and 551 g). The negative interaction means the combined effect is sub-additive. The growth benefit of warm habitat is realized mainly by fish that survive to old ages and large sizes. Under low cold proportions, warm habitat also truncates the Age structure (survival), so the growth gain acts on a population with fewer old fish. As a result, the full effect (+388 and +300 g) is smaller than the sum of the growth and age-structure effects computed separately. In effect, the two mechanisms partly cancel each other, because the survival cost removes some of the individuals who would have carried the largest growth gains. Growth still dominates, so the net shift remains strongly positive. The same pattern appears, more weakly, in the base scenario at 10% cold (−24 g). At 95% cold the total shift is near zero (0.5 g in the base scenario, 6 g under high P). The interaction percentages there are therefore unstable and shouldn't be interpreted.
+
+
+#### Manuscript figure: growth and size-spectra decomposition
+
+Combines mean weight-at-age (panel A) with the additive decomposition of the shift in mean weight into growth, age-structure and interaction components (panels B-C). Must come after the weight-at-age and counterfactual chunks above, which create `waa_rep`, `frac_df`, `area_df` and `area_rep`. Panel A shows one line per replicate; panels B-C show the mean decomposition among replicates with each replicate's total shift as small points.
+
+```{r include=FALSE, eval=FALSE}
+#| label: fig-growth-mechanism
+#| fig-width: 11
+#| fig-height: 8
+#| fig-cap: "Individual growth drives the benefit of seasonally warm habitat to size structure. (A) Mean weight-at-age on Oct. 1 for a subset of cold habitat availabilities (one line per replicate; ribbons are ±1 SD among individuals; ages with fewer than 5 individuals in a replicate omitted). (B-C) Decomposition of the shift in mean body weight relative to the cold-only scenario, estimated by resampling age structure and weight-at-age (growth) from the cold-only and cold + warm scenarios (B) or cold + warm (high P) scenarios (C). Decompositions are calculated within each replicate. Bars show the mean among replicates of the additive contributions of growth, age structure and their interaction (residual); diamonds show the mean total observed shift and small points show the total for each replicate. Negative bars indicate mechanisms that reduce mean weight."
+
+# Subset of cold availabilities shown in panel A (all are shown in the decomposition)
+waa_show <- c("90% cold", "70% cold", "50% cold", "30% cold", "10% cold")
+
+# One line and ribbon per replicate (waa_rep: mean +/- SD among individuals within a replicate)
+g_waa <- waa_rep |>
+  filter(label %in% waa_show) |>
+  ggplot(aes(x = age_class, y = mean_wt, color = hab_type, fill = hab_type,
+             group = interaction(hab_type, rep))) +
+  geom_ribbon(aes(ymin = pmax(0, mean_wt - sd_wt), ymax = mean_wt + sd_wt),
+              alpha = 0.08, color = NA) +
+  geom_line(linewidth = 0.5) +
+  scale_color_manual(values = hab_cols, name = "Habitat scenario") +
+  scale_fill_manual(values  = hab_cols, name = "Habitat scenario") +
+  scale_x_continuous(breaks = seq(0, max(waa_rep$age_class), by = 2)) +
+  facet_wrap(~label, nrow = 1) +
+  labs(x = "Age class (years)", y = "Mean weight (g)") +
+  theme_bw(base_size = 12) +
+  theme(panel.grid = element_blank(), axis.text = element_text(color = "black"))
+
+# dec_cols <- c("Growth" = "#FC8D59", "Age structure" = "#6BAED6", "Interaction (residual)" = "#B2DF8A")
+# obs_pts  <- area_df |> filter(observed, age_hab != "Cold only")
+# dec_ylim <- range(c(frac_df$area, obs_pts$area), na.rm = TRUE)
+# 
+# dec_plot <- function(alt, title_str) {
+#   ggplot(filter(frac_df, alt_hab == alt), aes(x = scen_key, y = area, fill = component)) +
+#     geom_col(position = "stack") +
+#     geom_hline(yintercept = 0, linewidth = 0.4) +
+#     geom_point(data = filter(obs_pts, alt_hab == alt), aes(x = scen_key, y = area),
+#                inherit.aes = FALSE, shape = 18, size = 3.5) +
+#     scale_fill_manual(values = dec_cols, name = "Mechanism") +
+#     scale_x_discrete(limits = scen_meta$scen_key) +
+#     scale_y_continuous(breaks = c(-200,0,200,400), limits = c(-250,450)) +
+#     # coord_cartesian(ylim = c(-250,450)) +
+#     labs(x = "Cold habitat availability (%)",
+#          y = "Contribution to mean weight shift (g)", title = title_str) +
+#     theme_bw(base_size = 12) +
+#     theme(panel.grid = element_blank(), axis.text = element_text(color = "black"))
+# }
+# 
+# g_d1 <- dec_plot("Cold + Warm", "Cold + Warm")
+# g_d2 <- dec_plot("Cold + Warm (high P)", "Cold + Warm (high P)") +
+#   theme(axis.title.y = element_blank(), axis.text.y = element_blank())
+
+g_dec <- ggplot(frac_df, aes(x = scen_key, y = area, fill = component)) +
+  geom_col(position = "stack") +
+  geom_hline(yintercept = 0, linewidth = 0.4) +
+  # Observed total shift: each replicate (small points) and the mean among replicates (diamond)
+  # geom_point(
+  #   data = area_rep |> filter(observed == TRUE, age_hab != "Cold only"),
+  #   aes(x = scen_key, y = area),
+  #   inherit.aes = FALSE, shape = 16, size = 1.2, alpha = 0.6,
+  #   position = position_jitter(width = 0.15, height = 0)
+  # ) +
+  geom_point(
+    data = area_df |> filter(observed == TRUE, age_hab != "Cold only"),
+    aes(x = scen_key, y = area),
+    inherit.aes = FALSE, shape = 18, size = 4
+  ) +
+  scale_fill_manual(
+    values = c("Growth" = "#65A479", "Age structure (survival)" = "#D5695D",
+               "Interaction (residual)" = "#D3BA68"),
+    name = "Mechanism"
+  ) +
+  scale_x_discrete(limits = scen_meta$scen_key[-1]) +
+  scale_y_continuous(breaks = c(-200,0,200,400)) +
+  facet_wrap(~alt_hab, ncol = 2) +
+  labs(
+    x = "Cold habitat availability (%)",
+    y = "Contribution to mean weight shift (g)"
+  ) +
+  theme_bw(base_size = 12) +
+  theme(legend.position = "right", panel.grid = element_blank(),
+        axis.text = element_text(color = "black"))
+
+jpeg("figures/GrowthSizeSpectra_multiseed.jpg", width = 9, height = 7, units = "in", res = 1000)
+g_waa / g_dec +
+  plot_layout(heights = c(1, 1)) 
+dev.off()
+```
+
+
+
+
+### Manuscript figure: summer bottleneck on recruitment
+
+Compact summary of the chain of events behind the summer bottleneck on age-0 recruitment. Crowding of age-0 fish in the cold patch during summer (A) constrains growth through density-dependent consumption (B), which prolongs the period in which age-0 fish are small and vulnerable to size-based mortality (C), limiting the number of recruits at the Oct. 1 census (D). Each line is one replicate (seed); lines are among-year means with ±1 SD ribbons, except panel C, which is pooled across cohorts within a run. The summaries are computed from the live scenario tables (`dp` and `surv_by_dsh` in `ibm_list_live`) rather than from the legacy chunks in the OLD section, which depend on a per-fish table (`s$df`) that is no longer loaded.
+
+```{r}
+#| label: fig-summer-bottleneck
+#| fig-width: 8
+#| fig-height: 7
+#| fig-cap: "The summer bottleneck on age-0 recruitment. (A) Mean June-August density of age-0 fish in the cold patch. (B) Mean June-August specific growth rate of living age-0 fish. (C) Cumulative size based survival probability of age-0 fish from hatching through Sep. 30. (D) Mean number of age-0 recruits at the Oct. 1 census. Each line is one replicate (5 per habitat scenario); ribbons are ±1 SD among years for A, B and D. Panel C is pooled across cohorts within a run and has no ribbon. Cold-only scenarios are unaffected by cold habitat availability, whereas in the cold + warm scenarios crowding in the shrinking cold patch depresses growth and size-based survival; the effects weaken at the lowest cold availability."
+
+f_bneck <- function(s) {
+  a_cold <- s$pc * 2.0  # cold-patch area (total area = 2)
+  dp0    <- s$dp |> filter(age_group == 0L)
+
+  # A: mean Jul-Aug age-0 density in the cold patch
+  dens <- dp0 |>
+    filter(patch == "cold", month(date) %in% 6:8) |>
+    group_by(date) |>
+    summarise(n = sum(n_alive), .groups = "drop") |>
+    group_by(year = year(date)) |>
+    summarise(value = mean(n / a_cold), .groups = "drop")
+
+  # B: May-Aug specific growth rate (x 1e-3) of living age-0 fish, pooled over fish-days
+  gr <- dp0 |>
+    filter(month(date) %in% 6:8) |>
+    group_by(year = year(date)) |>
+    summarise(value = sum(sum_ggd_alive) / sum(n_ggd_alive) * 1000, .groups = "drop")
+
+  # C: cumulative log of mean daily size-based survival probability, May 1 (dsh 0) through
+  # Sep 30 (dsh 152), i.e. up to the Oct 1 census (dsh 153).
+  # surv_by_dsh is pooled across cohorts, so there is one value per run (no among-year SD).
+  surv <- s$surv_by_dsh |>
+    filter(dsh < 153L) |>
+    summarise(value = prod((sum_p_sg / n)))
+
+  bind_rows(mutate(dens, metric = "dens"), mutate(gr, metric = "gr"), mutate(surv, metric = "surv")) |>
+    mutate(prop_cold = s$pc, hab_type = s$ht, rep = s$rep)
+}
+
+bneck_df <- bind_rows(lapply(ibm_list_live, f_bneck)) |>
+  mutate(hab_type = factor(hab_type, levels = c("Cold only", "Cold + Warm", "Cold + Warm (high P)")))
+
+# Within each replicate: mean and SD among years (SD is NA for metric C, one value per run)
+bneck_rep <- bneck_df |>
+  group_by(metric, hab_type, prop_cold, rep) |>
+  summarise(mean_v = mean(value), sd_v = sd(value), .groups = "drop")
+
+# One line per replicate (5 per habitat scenario); ribbon = +/- 1 SD among years
+bn_panel <- function(m, ylab) {
+  ggplot(filter(bneck_rep, metric == m),
+         aes(x = prop_cold, y = mean_v, color = hab_type, fill = hab_type,
+             group = interaction(hab_type, rep))) +
+    geom_ribbon(aes(ymin = pmax(0, mean_v - sd_v), ymax = mean_v + sd_v),
+                alpha = 0.12, color = NA, na.rm = TRUE) +
+    geom_line(linewidth = 0.5) +
+    scale_color_manual(values = hab_cols, name = "Habitat scenario") +
+    scale_fill_manual(values  = hab_cols, name = "Habitat scenario") +
+    scale_x_continuous(breaks = c(1, 0.8, 0.6, 0.4, 0.2),
+                       labels = scales::label_percent(accuracy = 1, suffix = ""),
+                       transform = "reverse") +
+    labs(x = NULL, y = ylab) +
+    theme_bw(base_size = 12) +
+    theme(panel.grid = element_blank(), axis.text = element_text(color = "black"),
+          plot.title = element_text(size = 11))
+}
+
+b_dens <- bn_panel("dens", "Mean summer cold patch\ndensity (fish / unit area)") +
+  scale_y_continuous(limits = c(0, NA))
+# Markdown title (ggtext) so the two lines use normal line spacing; atop() spaces them too widely
+b_gr   <- bn_panel("gr", "Mean summer growth rate<br>(g g<sup>-1</sup> d<sup>-1</sup> \u00d7 10<sup>-3</sup>)") +
+  scale_y_continuous(limits = c(0, NA)) +
+  theme(axis.title.y = ggtext::element_markdown(angle = 90, vjust = 1, margin = margin(r = 3)))
+b_surv <- bn_panel("surv", "Cumul. size-based Pr(survival)\n(hatching through 30 Sept.)") +
+  scale_y_continuous(limits = c(0, NA))
+
+# D: age-0 recruits (age class 0) at the Oct 1 census; mean and SD among years within
+# each replicate, with zero-count years included
+rec_df <- exp_oct1 |>
+  filter(age_class == 0L) |>
+  count(hab_type, prop_cold, rep, year, name = "n") |>
+  complete(nesting(hab_type, prop_cold, rep), year = sort(unique(exp_oct1$year)), fill = list(n = 0L)) |>
+  group_by(hab_type, prop_cold, rep) |>
+  summarise(mean_n = mean(n), sd_n = sd(n), .groups = "drop")
+
+b_rec <- ggplot(rec_df, aes(x = prop_cold, y = mean_n, color = hab_type, fill = hab_type,
+                            group = interaction(hab_type, rep))) +
+  geom_ribbon(aes(ymin = pmax(0, mean_n - sd_n), ymax = mean_n + sd_n), alpha = 0.12, color = NA) +
+  geom_line(linewidth = 0.5) +
+  scale_color_manual(values = hab_cols, name = "Habitat scenario") +
+  scale_fill_manual(values  = hab_cols, name = "Habitat scenario") +
+  scale_x_continuous(breaks = c(1, 0.8, 0.6, 0.4, 0.2),
+                     labels = scales::label_percent(accuracy = 1, suffix = ""),
+                     transform = "reverse") +
+  scale_y_continuous(limits = c(0, NA)) +
+  labs(x = NULL, y = "Recruitment (1 Oct. N)") +
+  theme_bw(base_size = 12) +
+  theme(panel.grid = element_blank(), axis.text = element_text(color = "black"),
+        plot.title = element_text(size = 11))
+
+(b_dens + b_gr) / (b_surv + b_rec) +
+  plot_layout(nrow = 2, guides = "collect") +
+  plot_annotation(caption = "Cold habitat availability (%)",
+                  theme = theme(plot.caption = element_text(hjust = 0.36, size = 12))) &
+  theme(legend.position = "right")
+```
+
+```{r include=FALSE, eval=FALSE}
+jpeg("figures/Age0Bottleneck_multiseed.jpg", width = 8, height = 5.5, units = "in", res = 1000)
+(b_dens + b_gr) / (b_surv + b_rec) +
+  plot_layout(nrow = 2, guides = "collect") +
+  plot_annotation(caption = "Cold habitat availability (%)",
+                  theme = theme(plot.caption = element_text(hjust = 0.4, size = 12))) &
+  theme(legend.position = "right")
+dev.off()
+```
 
 
 ## Mechanisms and details

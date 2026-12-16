@@ -472,7 +472,7 @@ scenarios <- list(
 
 
 # ── Design inputs ────────────────────────────────────────
-exp_n_reps  <- 1
+exp_n_reps  <- 5
 exp_A_total <- 2.0
 exp_prop_cold    <- seq(from = 0.1, to = 1.0, by = 0.1) #c(0.05, 0.25, 0.50, 0.75, 0.95, 1.00) #
 exp_harvest_rate <- seq(from = 0, to = 0.95, by = 0.05)
@@ -608,7 +608,7 @@ p_temp_year <- habitat_df |>
 
 
 p_area_percent <- tibble(
-  prop_cold = seq(0, 1, by = 0.1)
+  prop_cold = seq(0.1, 1, by = 0.1)
 ) |>
   mutate(
     cold_area = prop_cold * 2,
@@ -618,7 +618,7 @@ p_area_percent <- tibble(
   mutate(
     habitat = factor(habitat, levels = c("warm_area", "cold_area"),
                      labels = c("Seasonally warm", "Perennially cold")),
-    prop_cold_label = factor(prop_cold, labels = paste0(seq(0, 100, 10)))
+    prop_cold_label = factor(prop_cold, labels = paste0(seq(10, 100, 10)))
   ) |>
   ggplot(aes(x = prop_cold_label, y = area, fill = habitat)) +
   geom_col(alpha = 0.8) +
